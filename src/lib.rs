@@ -7,6 +7,11 @@
 
 use std::fmt;
 
+/// APT package-list index loading (`Packages` files, incl. compressed).
+pub mod lists;
+
+pub use lists::{load_dir, parse_packages, ListsError};
+
 /// Errors querying the cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheError {
@@ -38,6 +43,14 @@ pub struct PackageRecord {
     pub description: String,
     /// Source package name, if different.
     pub source: Option<String>,
+    /// Pool-relative path of the `.deb`, if known.
+    pub filename: Option<String>,
+    /// Compressed `.deb` size in bytes, if known.
+    pub size: Option<u64>,
+    /// SHA-256 of the `.deb`, if known.
+    pub sha256: Option<String>,
+    /// Raw dependency clauses (unparsed), if declared.
+    pub depends: Vec<String>,
 }
 
 impl PackageRecord {
@@ -59,6 +72,10 @@ impl PackageRecord {
             version,
             description: description.into(),
             source: None,
+            filename: None,
+            size: None,
+            sha256: None,
+            depends: Vec::new(),
         })
     }
 }
@@ -86,8 +103,7 @@ impl PackageCache {
         self.packages
             .iter()
             .filter(|p| {
-                p.name.to_lowercase().contains(&q)
-                    || p.description.to_lowercase().contains(&q)
+                p.name.to_lowercase().contains(&q) || p.description.to_lowercase().contains(&q)
             })
             .collect()
     }
@@ -98,6 +114,11 @@ impl PackageCache {
             .iter()
             .find(|p| p.name == name)
             .ok_or_else(|| CacheError::NotFound(name.to_string()))
+    }
+
+    /// All records for a package name (multi-arch indexes may list several).
+    pub fn records(&self, name: &str) -> Vec<&PackageRecord> {
+        self.packages.iter().filter(|p| p.name == name).collect()
     }
 
     /// Number of cached records.

@@ -3,8 +3,11 @@ name = "sigmaos_apt_cache"
 version = "0.1.0"
 edition = "2021"
 
-[dependencies]
-
 [lib]
 name = "sigmaos_apt_cache"
 path = "src/lib.rs"
+
+[dependencies]
+flate2 = "1"
+xz2 = "0.1"
+zstd = "0.13"
