@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! SigmaOS-apt-cache — apt-cache-style package metadata query, Debian-inspired.
 //!
 //! Models the read side of APT: an in-memory cache of package records that
