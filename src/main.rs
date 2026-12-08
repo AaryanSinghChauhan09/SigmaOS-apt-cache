@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-apt-cache — apt-cache-style package metadata query.
 //!
 //! Loads `Packages` indexes from the APT lists directory
