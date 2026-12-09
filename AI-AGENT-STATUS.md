@@ -11,8 +11,8 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 - **Implementation:** Rust crate — 3 source file(s), ~915 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 2
-- **Last commit:** apt-cache: add depends/rdepends/dep_closure + Debian version ordering (2026-12-09)
-- **Working tree:** clean
+- **Last commit:** docs: regenerate AI-AGENT-STATUS.md (2026-12-09)
+- **Working tree:** 1 uncommitted change(s)
 
 ## Connection status
 
