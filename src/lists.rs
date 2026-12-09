@@ -92,20 +92,23 @@ pub fn decompress(path: &Path) -> Result<Vec<u8>, ListsError> {
 /// when the stanza lacks `Package` or `Version` fields.
 fn record_from_stanza(stanza: &str) -> Option<PackageRecord> {
     let mut fields: Vec<(String, String)> = Vec::new();
-    let mut cur_key: Option<String> = None;
+    // index of the field a continuation extends — last-added, since
+    // duplicate field names are legal in deb822
+    let mut cur_idx: Option<usize> = None;
     for line in stanza.lines() {
         if line.starts_with(' ') || line.starts_with('\t') {
-            if let Some(key) = cur_key.as_mut() {
-                if let Some((_, val)) = fields.iter_mut().find(|(k, _)| k == key) {
-                    val.push('\n');
-                    val.push_str(line.trim());
-                }
+            if let Some(i) = cur_idx {
+                fields[i].1.push('\n');
+                fields[i].1.push_str(line.trim());
             }
             continue;
         }
-        let (key, value) = line.split_once(':')?;
+        // a malformed line invalidates only itself, not the stanza
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
         fields.push((key.trim().to_string(), value.trim().to_string()));
-        cur_key = Some(key.trim().to_string());
+        cur_idx = Some(fields.len() - 1);
     }
     let get = |k: &str| {
         fields
@@ -223,6 +226,36 @@ Description: Vi IMproved\n\
         fs::create_dir_all(&dir).unwrap();
         assert!(matches!(load_dir(&dir), Err(ListsError::Empty)));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_line_does_not_drop_stanza() {
+        // one bad line must not invalidate the whole record
+        let recs =
+            parse_packages("Package: ok\nVersion: 1.0\nthis is not a field\nDescription: fine\n\n");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].name, "ok");
+    }
+
+    #[test]
+    fn duplicate_fields_first_match_and_continuation_safe() {
+        // duplicate fields: lookup keeps first-match semantics; the
+        // continuation must bind to the last field without corrupting
+        // the first or panicking
+        let stanza = "Package: p\nVersion: 1\n\
+                      Description: first\nDescription: second\n extended line\n\n";
+        let recs = parse_packages(stanza);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].description, "first");
+    }
+
+    #[test]
+    fn depends_continuation_lines_join() {
+        let stanza = "Package: p\nVersion: 1\nDescription: d\n\
+                      Depends: libc6 (>= 2.38),\n libtinfo6\n\n";
+        let recs = parse_packages(stanza);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].depends, vec!["libc6 (>= 2.38)", "libtinfo6"]);
     }
 
     #[test]
