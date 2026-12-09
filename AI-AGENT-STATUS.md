@@ -8,10 +8,10 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-apt-cache
 - **Description:** apt-cache package index: PackageRecord store with search/show queries.
-- **Implementation:** Rust crate — 3 source file(s), ~534 LOC
+- **Implementation:** Rust crate — 3 source file(s), ~567 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 2
-- **Last commit:** docs: add AI-AGENT-STATUS.md (generated component status + agent rules) (9 hours ago)
+- **Last commit:** apt-cache: harden Packages stanza parsing (2 hours ago)
 - **Working tree:** clean
 
 ## Connection status
