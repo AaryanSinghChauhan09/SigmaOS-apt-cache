@@ -8,16 +8,16 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-apt-cache
 - **Description:** apt-cache package index: PackageRecord store with search/show queries.
-- **Implementation:** Rust crate — 3 source file(s), ~567 LOC
+- **Implementation:** Rust crate — 3 source file(s), ~915 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 2
-- **Last commit:** docs: refresh AI-AGENT-STATUS.md (generated status, connections, agent rules) (2026-12-09)
-- **Working tree:** 1 uncommitted change(s)
+- **Last commit:** apt-cache: add depends/rdepends/dep_closure + Debian version ordering (2026-12-09)
+- **Working tree:** clean
 
 ## Connection status
 
 - **Origin:** https://github.com/AaryanSinghChauhan09/SigmaOS-apt-cache.git
-- **Unpushed commits:** 2
+- **Unpushed commits:** 0
 - **Registry:** declared in COMPONENTS.toml
 - **Interconnect:** `tools-sigmaos.sh` present
 - **Provides:** component
