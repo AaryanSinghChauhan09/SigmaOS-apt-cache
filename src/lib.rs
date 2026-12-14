@@ -497,7 +497,7 @@ mod tests {
     #[test]
     fn arrange_dep_graph_act_closure_assert_bfs() {
         let mut c = PackageCache::new();
-        let mut mk = |n: &str, v: &str, deps: &[&str]| {
+        let mk = |n: &str, v: &str, deps: &[&str]| {
             let mut r = PackageRecord::new(n, v, "d").unwrap();
             r.depends = deps.iter().map(|s| s.to_string()).collect();
             r
