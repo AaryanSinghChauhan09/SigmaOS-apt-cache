@@ -1,6 +1,6 @@
 ---
 name: sigmaos-apt-cache-maintenance
-description: Maintain SigmaOS-apt-cache (system): apt-cache package index: PackageRecord store with search/show queries.
+description: "Maintain SigmaOS-apt-cache (system): apt-cache package index: PackageRecord store with search/show queries."
 ---
 
 # SigmaOS-apt-cache Maintenance & Parity Skill
