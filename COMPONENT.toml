@@ -7,7 +7,7 @@ description = "apt-cache package index: PackageRecord store with search/show que
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-apt-cache"]
 depends_on = []
 
 [maturity]
