@@ -4,7 +4,7 @@ apt-cache package index: PackageRecord store with search/show queries
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-apt-cache`
 - **Maturity:** Implemented
 - **Language:** rust
 
