@@ -3,7 +3,7 @@ name = "sigmaos_apt_cache"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "SigmaOS apt-cache component"
+description = "apt-cache package index: PackageRecord store with search/show queries."
 
 [lib]
 name = "sigmaos_apt_cache"
