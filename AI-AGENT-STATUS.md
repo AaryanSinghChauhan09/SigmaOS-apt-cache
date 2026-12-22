@@ -8,10 +8,10 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-apt-cache
 - **Description:** apt-cache package index: PackageRecord store with search/show queries.
-- **Implementation:** Rust — 4 source file(s), ~1052 LOC + 3 shell script(s), ~207 LOC
+- **Implementation:** Rust — 4 source file(s), ~1052 LOC + 3 shell script(s), ~208 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 2
-- **Last commit:** chore: sync Cargo.toml description from component manifest (2026-12-22)
+- **Last commit:** fix: define root before repo_of so check resolves deps under set -u (2026-12-22)
 - **Working tree:** clean
 
 ## Connection status
