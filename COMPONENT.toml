@@ -4,6 +4,7 @@ tier = 2
 stability = "beta"
 language = "rust"
 description = "apt-cache package index: PackageRecord store with search/show queries."
+license = "GPL-3.0-or-later"
 upstream = []
 
 [contract]
