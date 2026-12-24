@@ -7,17 +7,17 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 ## Current working status
 
 - **Component:** SigmaOS-apt-cache
-- **Description:** apt-cache package index: PackageRecord store with search/show queries.
-- **Implementation:** Rust — 4 source file(s), ~1052 LOC + 3 shell script(s), ~208 LOC
+- **Description:** apt-cache package index: PackageRecord store with search/show queries plus pkgcache.bin decoder, apt Configuration parser, and apt-pkg helper ports.
+- **Implementation:** Rust — 8 source file(s), ~5422 LOC + 3 shell script(s), ~208 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 2
-- **Last commit:** build: commit Cargo.lock for --locked deb builds (2026-12-23)
+- **Last commit:** feat: madison + policy commands over pkgCache version files (2026-12-24)
 - **Working tree:** clean
 
 ## Connection status
 
 - **Origin:** https://github.com/AaryanSinghChauhan09/SigmaOS-apt-cache.git
-- **Unpushed commits:** 0
+- **Unpushed commits:** 5
 - **Registry:** declared in COMPONENTS.toml
 - **Interconnect:** `tools-sigmaos.sh` present
 - **Provides:** sigmaos-apt-cache
@@ -26,9 +26,9 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 ## What's next
 
 - **Declared maturity:** `Implemented`
-- **Next milestone:** Hardware and runtime integration
-- **Test evidence:** Compiles and passes AAA unit tests; tests/build-deb.sh: dpkg-deb pack + --help
-- Declared next milestone: Hardware and runtime integration
+- **Next milestone:** showsrc over SourceVersion records; apt_preferences pin priorities for policy
+- **Test evidence:** cargo test (36 AAA tests incl. pkgcache decode failure paths + XXH3 hash round-trip, stanza_at offsets, config parser + system_config pkgInitConfig port); verified live against real /var/cache/apt/pkgcache.bin (apt 3.2.2): decode + integrity OK, --pkgcache search/show/stats returns 100584 deduped records with hydrated Filename/Size/SHA256/Depends
+- Declared next milestone: showsrc over SourceVersion records; apt_preferences pin priorities for policy
 - Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
 - Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
 
