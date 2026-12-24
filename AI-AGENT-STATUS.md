@@ -8,10 +8,10 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-apt-cache
 - **Description:** apt-cache package index: PackageRecord store with search/show queries plus pkgcache.bin decoder, apt Configuration parser, and apt-pkg helper ports.
-- **Implementation:** Rust — 9 source file(s), ~6285 LOC + 3 shell script(s), ~208 LOC
+- **Implementation:** Rust — 10 source file(s), ~6794 LOC + 3 shell script(s), ~208 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 2
-- **Last commit:** feat: apt_preferences pin priorities for policy (policy.cc port) (2026-12-24)
+- **Last commit:** feat: sources.list origin strings — policy/madison now match apt byte-for-byte (2026-12-24)
 - **Working tree:** clean
 
 ## Connection status
@@ -26,9 +26,9 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 ## What's next
 
 - **Declared maturity:** `Implemented`
-- **Next milestone:** showsrc over SourceVersion records; sources.list URI fidelity for policy/madison origins
+- **Next milestone:** showsrc over SourceVersion records; apt-get-style depends graph traversal
 - **Test evidence:** cargo test (36 AAA tests incl. pkgcache decode failure paths + XXH3 hash round-trip, stanza_at offsets, config parser + system_config pkgInitConfig port); verified live against real /var/cache/apt/pkgcache.bin (apt 3.2.2): decode + integrity OK, --pkgcache search/show/stats returns 100584 deduped records with hydrated Filename/Size/SHA256/Depends
-- Declared next milestone: showsrc over SourceVersion records; sources.list URI fidelity for policy/madison origins
+- Declared next milestone: showsrc over SourceVersion records; apt-get-style depends graph traversal
 - Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
 - Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
 
