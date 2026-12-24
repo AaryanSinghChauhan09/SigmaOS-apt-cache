@@ -5,7 +5,8 @@
 //! (`/var/lib/apt/lists`, or `--lists DIR` / `$SIGMAOS_APT_LISTS`)
 //! and answers `search`, `show`, and `stats` queries.
 
-use std::io::Write;
+use std::collections::HashSet;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -976,6 +977,813 @@ fn display_record_v1(
     Ok(true)
 }
 
+// ---- pkgTagSection port (apt-pkg/tagfile.cc, tagfile-order.c) ----
+//
+// `DisplayRecordV2` rewrites a stanza through `Tags.Write` with the
+// `TFRewritePackageOrder` field order and a rewrite/remove list. The
+// pieces below port `Scan` (tag table), `Find`/`FindRaw`/`Exists`/
+// `FindULL`, `WriteTag`, `RewriteTags`, and `Write`'s three passes.
+
+/// `iTFRewritePackageOrder` — field order for the first Write pass.
+const TAG_ORDER: &[&str] = &[
+    "Package",
+    "Package-Type",
+    "Architecture",
+    "Architecture-Variant",
+    "Subarchitecture",
+    "Version",
+    "Kernel-Version",
+    "Built-Using",
+    "Static-Built-Using",
+    "Built-For-Profiles",
+    "Auto-Built-Package",
+    "Multi-Arch",
+    "Status",
+    "Priority",
+    "Build-Essential",
+    "Protected",
+    "Important",
+    "Essential",
+    "Installer-Menu-Item",
+    "Section",
+    "Source",
+    "Origin",
+    "Phased-Update-Percentage",
+    "Maintainer",
+    "Original-Maintainer",
+    "Bugs",
+    "Config-Version",
+    "Conffiles",
+    "Triggers-Awaited",
+    "Triggers-Pending",
+    "Installed-Size",
+    "Provides",
+    "Pre-Depends",
+    "Depends",
+    "Recommends",
+    "Suggests",
+    "Conflicts",
+    "Breaks",
+    "Replaces",
+    "Enhances",
+    "Filename",
+    "MSDOS-Filename",
+    "Size",
+    "MD5sum",
+    "SHA1",
+    "SHA256",
+    "SHA512",
+    "Homepage",
+    "Description",
+    "Description-md5",
+    "Tag",
+    "Task",
+];
+
+/// `HashString::_SupportedHashes` — fields stripped unless
+/// `APT::Cache::ShowFull` is set.
+const SUPPORTED_HASHES: &[&str] = &["SHA512", "SHA256", "SHA1", "MD5Sum", "Checksum-FileSize"];
+
+/// `pkgTagHash` known keys (apt-pkg/tagfile-keys.list): lookups for
+/// these names match field names byte-exactly (case-sensitive); all
+/// other names match case-insensitively.
+fn is_known_tag_key(name: &str) -> bool {
+    matches!(
+        name,
+        "Architecture"
+            | "Auto-Built-Package"
+            | "Binary"
+            | "Breaks"
+            | "Build-Conflicts"
+            | "Build-Conflicts-Arch"
+            | "Build-Conflicts-Indep"
+            | "Build-Depends"
+            | "Build-Depends-Arch"
+            | "Build-Depends-Indep"
+            | "Build-Essential"
+            | "Built-For-Profiles"
+            | "Built-Using"
+            | "Checksums-Md5"
+            | "Checksums-Sha1"
+            | "Checksums-Sha256"
+            | "Checksums-Sha512"
+            | "Conffiles"
+            | "Config-Version"
+            | "Conflicts"
+            | "Depends"
+            | "Description"
+            | "Description-md5"
+            | "Directory"
+            | "Enhances"
+            | "Essential"
+            | "Filename"
+            | "Files"
+            | "Format"
+            | "Homepage"
+            | "Important"
+            | "Installed-Size"
+            | "Maintainer"
+            | "MD5sum"
+            | "Multi-Arch"
+            | "Origin"
+            | "Original-Maintainer"
+            | "Package"
+            | "Package-List"
+            | "Package-Type"
+            | "Phased-Update-Percentage"
+            | "Pre-Depends"
+            | "Priority"
+            | "Protected"
+            | "Provides"
+            | "Recommends"
+            | "Replaces"
+            | "Section"
+            | "SHA1"
+            | "SHA256"
+            | "SHA512"
+            | "Size"
+            | "Source"
+            | "Source-Version"
+            | "Standards-Version"
+            | "Static-Built-Using"
+            | "Status"
+            | "Suggests"
+            | "Tag"
+            | "Task"
+            | "Testsuite"
+            | "Testsuite-Triggers"
+            | "Uploaders"
+            | "Vcs-Arch"
+            | "Vcs-Browser"
+            | "Vcs-Bzr"
+            | "Vcs-Cvs"
+            | "Vcs-Darcs"
+            | "Vcs-Git"
+            | "Vcs-Hg"
+            | "Vcs-Mtn"
+            | "Vcs-Svn"
+            | "Version"
+            | "Architecture-Variant"
+    )
+}
+
+/// One parsed tag (`pkgTagSectionPrivate::TagData`): name span, value
+/// start, and the boundary where the next tag (or the record sentinel)
+/// begins — the end used by `FindInternal`/`FindRawInternal`.
+struct TagEntry {
+    name_start: usize,
+    name_end: usize,
+    value_start: usize,
+    boundary: usize,
+}
+
+/// `pkgTagSection::Scan` over an in-memory record: collect every field
+/// header up to the first blank-line terminator. Returns the entries
+/// and the sentinel offset (the `\r`/`\n` position `TrimRecord`
+/// recorded). `None` mirrors upstream `Scan` failure.
+fn parse_tag_section(buf: &[u8]) -> Option<(Vec<TagEntry>, usize)> {
+    let len = buf.len();
+    let mut pos = 0usize;
+    let mut raw: Vec<(usize, usize, usize)> = Vec::new(); // (name_start, name_end, value_start)
+    let sentinel;
+    loop {
+        if pos >= len {
+            return None;
+        }
+        if !is_space(buf[pos]) {
+            // Field line: find ':' anywhere ahead (upstream memchr's
+            // to End, not just the line end).
+            let colon = buf[pos..]
+                .iter()
+                .position(|&b| b == b':')
+                .map(|i| pos + i)?;
+            // EndTag: last non-space before the colon, exclusive.
+            let mut name_end = colon;
+            while name_end > pos && is_space(buf[name_end - 1]) {
+                name_end -= 1;
+            }
+            // Beginning of the value: skip whitespace; a '\n' not
+            // followed by ' ' stops the skip (value starts at '\n').
+            let mut vs = colon + 1;
+            while vs < len && is_space(buf[vs]) {
+                if buf[vs] == b'\n' && (vs + 1 >= len || buf[vs + 1] != b' ') {
+                    break;
+                }
+                vs += 1;
+            }
+            if vs >= len {
+                return None;
+            }
+            raw.push((pos, name_end, vs));
+            pos = vs;
+        }
+        // Advance to the next line, then past any '\r's; a '\n'
+        // following that is the record terminator.
+        let nl = buf[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| pos + i)?;
+        let mut stop = nl;
+        while stop + 1 < len && buf[stop + 1] == b'\r' {
+            stop += 1;
+        }
+        if stop + 1 < len && buf[stop + 1] == b'\n' {
+            sentinel = stop;
+            break;
+        }
+        pos = stop + 1;
+    }
+    let mut entries = Vec::with_capacity(raw.len());
+    for (i, &(ns, ne, vs)) in raw.iter().enumerate() {
+        let boundary = if i + 1 < raw.len() {
+            raw[i + 1].0
+        } else {
+            sentinel
+        };
+        entries.push(TagEntry {
+            name_start: ns,
+            name_end: ne,
+            value_start: vs,
+            boundary,
+        });
+    }
+    Some((entries, sentinel))
+}
+
+impl TagEntry {
+    fn name<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
+        &buf[self.name_start..self.name_end]
+    }
+}
+
+/// `pkgTagSection::Find` position lookup: last matching tag wins.
+/// Known keys compare byte-exact; extension keys case-insensitively.
+fn tag_find_pos(entries: &[TagEntry], buf: &[u8], name: &[u8]) -> Option<usize> {
+    let known = std::str::from_utf8(name)
+        .map(is_known_tag_key)
+        .unwrap_or(false);
+    entries.iter().rposition(|t| {
+        let tn = t.name(buf);
+        if known {
+            tn == name
+        } else {
+            tn.eq_ignore_ascii_case(name)
+        }
+    })
+}
+
+/// `FindInternal` — folded value `[StartValue, boundary)` with
+/// trailing whitespace trimmed.
+fn tag_find<'a>(entries: &[TagEntry], buf: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let pos = tag_find_pos(entries, buf, name)?;
+    let t = &entries[pos];
+    let mut end = t.boundary;
+    while end > t.value_start && is_space(buf[end - 1]) {
+        end -= 1;
+    }
+    Some(&buf[t.value_start..end])
+}
+
+/// `FindRawInternal` — raw value starting right after the ':' (leading
+/// whitespace kept), trailing whitespace trimmed.
+fn tag_find_raw<'a>(entries: &[TagEntry], buf: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let pos = tag_find_pos(entries, buf, name)?;
+    let t = &entries[pos];
+    // memchr ':' in [EndTag, StartValue): the field colon.
+    let colon = buf[t.name_end..t.value_start]
+        .iter()
+        .position(|&b| b == b':')
+        .map(|i| t.name_end + i)?;
+    let start = colon + 1;
+    let mut end = t.boundary;
+    while end > start && is_space(buf[end - 1]) {
+        end -= 1;
+    }
+    if start > end {
+        return None;
+    }
+    Some(&buf[start..end])
+}
+
+/// `FindULL` — strtoull over the folded value (<100 bytes), 0 default.
+fn tag_find_ull(entries: &[TagEntry], buf: &[u8], name: &[u8]) -> u64 {
+    let Some(v) = tag_find(entries, buf, name) else {
+        return 0;
+    };
+    if v.len() >= 100 {
+        return 0;
+    }
+    // strtoull: skip isspace, optional sign, decimal digits; partial
+    // parses allowed, overflow saturates at ULLONG_MAX.
+    let mut i = 0usize;
+    while i < v.len() && is_space(v[i]) {
+        i += 1;
+    }
+    let neg = match v.get(i) {
+        Some(b'-') => {
+            i += 1;
+            true
+        }
+        Some(b'+') => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    let mut val: u128 = 0;
+    let mut any = false;
+    while i < v.len() && v[i].is_ascii_digit() {
+        any = true;
+        val = (val * 10 + u128::from(v[i] - b'0')).min(u128::from(u64::MAX));
+        i += 1;
+    }
+    if !any {
+        return 0;
+    }
+    let v = val.min(u128::from(u64::MAX)) as u64;
+    if neg {
+        0u64.wrapping_sub(v)
+    } else {
+        v
+    }
+}
+
+/// `Tag::Rewrite` — empty data degrades to a removal.
+#[derive(Clone)]
+enum RwAction {
+    Remove,
+    Rewrite,
+}
+
+struct RwTag {
+    action: RwAction,
+    name: String,
+    data: String,
+}
+
+impl RwTag {
+    fn remove(name: &str) -> Self {
+        Self {
+            action: RwAction::Remove,
+            name: name.to_string(),
+            data: String::new(),
+        }
+    }
+    fn rewrite(name: &str, data: &str) -> Self {
+        if data.is_empty() {
+            Self::remove(name)
+        } else {
+            Self {
+                action: RwAction::Rewrite,
+                name: name.to_string(),
+                data: data.to_string(),
+            }
+        }
+    }
+}
+
+/// Resolved `APT::Color` state for `color()`/`WriteTag`.
+struct ShowColor {
+    on: bool,
+    field: Vec<u8>,
+    package: Vec<u8>,
+    neutral: Vec<u8>,
+}
+
+/// `InitOutput` color gate: tty + `APT::Color` + no NO_COLOR env.
+fn show_color(cfg: &config::Config) -> ShowColor {
+    let on = std::io::stdout().is_terminal()
+        && cfg.find_b("APT::Color", true)
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::env::var_os("APT_NO_COLOR").is_none();
+    let resolve = |name: &str| -> Vec<u8> {
+        if !on {
+            return Vec::new();
+        }
+        cfg_color(cfg, name).into_bytes()
+    };
+    ShowColor {
+        on,
+        field: resolve("Show::Field"),
+        package: resolve("Show::Package"),
+        neutral: resolve("Neutral"),
+    }
+}
+
+/// `Configuration::color(name)` — resolve `APT::Color::<name>` with
+/// the CndSet defaults apt installs when color is enabled.
+fn cfg_color(cfg: &config::Config, name: &str) -> String {
+    fn lookup(cfg: &config::Config, name: &str) -> Option<String> {
+        let v = cfg.find(&format!("APT::Color::{name}"), "");
+        if v.is_empty() {
+            None
+        } else {
+            Some(v)
+        }
+    }
+    fn resolve(cfg: &config::Config, name: &str, depth: u32) -> String {
+        if depth > 8 {
+            return String::new();
+        }
+        let Some(color) = lookup(cfg, name).or_else(|| {
+            let d = match name {
+                "Show::Field" => "\x1B[1m",
+                "Show::Package" => "\x1B[32m",
+                "Neutral" => "\x1B[0m",
+                "Highlight" | "Green" => "\x1B[32m",
+                "Bold" => "\x1B[1m",
+                "Red" => "\x1B[31m",
+                "Yellow" => "\x1B[33m",
+                "Blue" => "\x1B[34m",
+                "Magenta" => "\x1B[35m",
+                "Cyan" => "\x1B[36m",
+                "White" => "\x1B[37m",
+                _ => "",
+            };
+            if d.is_empty() {
+                None
+            } else {
+                Some(d.to_string())
+            }
+        }) else {
+            return String::new();
+        };
+        if color.contains(' ') {
+            color
+                .split(' ')
+                .map(|p| resolve(cfg, p, depth + 1))
+                .collect()
+        } else if let Some(stripped) = color.strip_prefix("\\x1B") {
+            format!("\x1B{stripped}")
+        } else if color.starts_with('\x1B') {
+            color
+        } else {
+            resolve(cfg, &color, depth + 1)
+        }
+    }
+    resolve(cfg, name, 0)
+}
+
+/// `color(name, content)` — prefix + content + Neutral reset.
+fn color_wrap(cx: &ShowColor, code: &[u8], content: &[u8]) -> Vec<u8> {
+    if !cx.on {
+        return content.to_vec();
+    }
+    let mut out = Vec::with_capacity(code.len() + content.len() + cx.neutral.len());
+    out.extend_from_slice(code);
+    out.extend_from_slice(content);
+    out.extend_from_slice(&cx.neutral);
+    out
+}
+
+/// `WriteTag` — `Name: value` (or `Name:value` for empty/space-led
+/// values), field name wrapped in `Show::Field` color.
+fn write_tag(
+    out: &mut impl Write,
+    name: &[u8],
+    value: &[u8],
+    cx: &ShowColor,
+) -> std::io::Result<()> {
+    let mut head = Vec::with_capacity(name.len() + 2);
+    if cx.on {
+        head.extend_from_slice(&cx.field);
+    }
+    head.extend_from_slice(name);
+    if value.is_empty() || is_space(value[0]) {
+        head.push(b':');
+    } else {
+        head.extend_from_slice(b": ");
+    }
+    if cx.on {
+        head.extend_from_slice(&cx.neutral);
+    }
+    out.write_all(&head)?;
+    out.write_all(value)?;
+    out.write_all(b"\n")
+}
+
+/// `RewriteTags` — scan the rewrite list for the first entry naming
+/// `tag` (case-insensitive). On a rewrite match the tag is emitted
+/// with the replacement data; on a remove match nothing is written.
+/// Returns `true` when a rewrite/remove consumed the tag.
+fn rewrite_tags(
+    out: &mut impl Write,
+    tag: &[u8],
+    rw: &[RwTag],
+    cx: &ShowColor,
+) -> std::io::Result<bool> {
+    for r in rw {
+        if r.name.len() == tag.len() && r.name.as_bytes().eq_ignore_ascii_case(tag) {
+            if let RwAction::Rewrite = r.action {
+                return write_tag(out, tag, r.data.as_bytes(), cx).map(|_| true);
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `pkgTagSection::Write` — ordered pass, unordered pass, then
+/// remaining rewrites.
+fn tags_write(
+    out: &mut impl Write,
+    entries: &[TagEntry],
+    buf: &[u8],
+    rw: &[RwTag],
+    cx: &ShowColor,
+) -> std::io::Result<()> {
+    // Pass 1: fields in TFRewritePackageOrder.
+    for &order in TAG_ORDER {
+        if rewrite_tags(out, order.as_bytes(), rw, cx)? {
+            continue;
+        }
+        if tag_find_pos(entries, buf, order.as_bytes()).is_none() {
+            continue;
+        }
+        let raw = tag_find_raw(entries, buf, order.as_bytes()).unwrap_or(&[]);
+        write_tag(out, order.as_bytes(), raw, cx)?;
+    }
+    // Pass 2: stanza fields missing from the order, in stanza order.
+    for t in entries {
+        let name = t.name(buf);
+        let in_order = TAG_ORDER
+            .iter()
+            .any(|o| o.len() == name.len() && o.as_bytes().eq_ignore_ascii_case(name));
+        if in_order {
+            continue;
+        }
+        if rewrite_tags(out, name, rw, cx)? {
+            continue;
+        }
+        let raw = tag_find_raw(entries, buf, name).unwrap_or(&[]);
+        write_tag(out, name, raw, cx)?;
+    }
+    // Pass 3: rewrites for fields the stanza lacks and the order
+    // doesn't cover (APT-* additions, Download-Size).
+    for r in rw {
+        if let RwAction::Remove = r.action {
+            continue;
+        }
+        if tag_find_pos(entries, buf, r.name.as_bytes()).is_some() {
+            continue;
+        }
+        if TAG_ORDER.iter().any(|o| {
+            o.len() == r.name.len() && o.as_bytes().eq_ignore_ascii_case(r.name.as_bytes())
+        }) {
+            continue;
+        }
+        write_tag(out, r.name.as_bytes(), r.data.as_bytes(), cx)?;
+    }
+    Ok(())
+}
+
+/// `PkgFileIterator::RelStr` — `v=,o=,a=,n=,l=` release conditions,
+/// `c=` component (or `a=` when no release file), `b=` architecture.
+fn pf_relstr(cache: &sigmaos_apt_cache::cache::Cache, pf: u32) -> String {
+    let rls = cache.pf_release(pf);
+    let mut res = String::new();
+    if rls == 0 {
+        if let Some(comp) = cache.pf_component(pf) {
+            if !comp.is_empty() {
+                res.push_str("a=");
+                res.push_str(comp);
+            }
+        }
+    } else {
+        let mut rel = String::new();
+        for (key, val) in [
+            ("v", cache.rls_version(rls)),
+            ("o", cache.rls_origin(rls)),
+            ("a", cache.rls_archive(rls)),
+            ("n", cache.rls_codename(rls)),
+            ("l", cache.rls_label(rls)),
+        ] {
+            if let Some(v) = val {
+                if !v.is_empty() {
+                    if !rel.is_empty() {
+                        rel.push(',');
+                    }
+                    rel.push_str(key);
+                    rel.push('=');
+                    rel.push_str(v);
+                }
+            }
+        }
+        res.push_str(&rel);
+        if let Some(comp) = cache.pf_component(pf) {
+            if !comp.is_empty() {
+                if !res.is_empty() {
+                    res.push(',');
+                }
+                res.push_str("c=");
+                res.push_str(comp);
+            }
+        }
+    }
+    if let Some(arch) = cache.pf_arch(pf) {
+        if !arch.is_empty() {
+            if !res.is_empty() {
+                res.push(',');
+            }
+            res.push_str("b=");
+            res.push_str(arch);
+        }
+    }
+    res
+}
+
+/// depCache `ReadState` — parse `Dir::State::extended_states` and
+/// collect package indices flagged `Auto-Installed` (pkgCache
+/// `Flag::Auto` equivalents).
+fn load_auto_installed(
+    cfg: &config::Config,
+    cache: &sigmaos_apt_cache::cache::Cache,
+) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    let path = cfg.find_file(
+        "Dir::State::extended_states",
+        "/var/lib/apt/extended_states",
+    );
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return out;
+    };
+    for stanza in text.split("\n\n") {
+        let reason: i64 = stanza_field(stanza, "Auto-Installed", true)
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        if reason <= 0 {
+            continue;
+        }
+        let Some(name) = stanza_field(stanza, "Package", false) else {
+            continue;
+        };
+        let arch = stanza_field(stanza, "Architecture", false)
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| "any".to_string());
+        let grp = cache.find_grp(&name);
+        if grp == 0 {
+            continue;
+        }
+        let mut pkg = cache.grp_find_pkg(grp, &arch);
+        if pkg == 0 || cache.pkg_versions(pkg).is_empty() {
+            continue;
+        }
+        out.insert(pkg);
+        if arch == "any" {
+            while let Some(next) = {
+                let n = cache.grp_next_pkg(grp, pkg);
+                (n != 0).then_some(n)
+            } {
+                if !cache.pkg_versions(next).is_empty() {
+                    out.insert(next);
+                }
+                pkg = next;
+            }
+        }
+    }
+    out
+}
+
+/// `SrcList->FindIndex`/`_system->FindIndex` + `Index->Describe(true)`
+/// for a version's index file: sources.list Describe, the dpkg-status
+/// path for the status "index", else `None` (upstream error path).
+fn index_describe(
+    cfg: &config::Config,
+    cache: &sigmaos_apt_cache::cache::Cache,
+    origins: &std::collections::HashMap<String, String>,
+    pf: u32,
+) -> Option<String> {
+    let fname = cache.pf_file_name(pf)?;
+    if let Some(d) = sigmaos_apt_cache::sources::describe(origins, fname) {
+        return Some(d);
+    }
+    // debSystem::FindIndex — the dpkg status file describes as its
+    // own path (pkgDebianIndexRealFile::Describe).
+    let status = cfg.find_file("Dir::State::status", "/var/lib/dpkg/status");
+    if fname == status {
+        return Some(fname.to_string());
+    }
+    None
+}
+
+/// `DisplayRecordV2` — `pkgTagSection::Write` rewrite of the stanza
+/// plus the translated `Description:` trailer.
+#[allow(clippy::too_many_arguments)]
+fn display_record_v2(
+    resolver: &mut DepResolver,
+    cfg: &config::Config,
+    prefs: &sigmaos_apt_cache::preferences::Preferences,
+    origins: &std::collections::HashMap<String, String>,
+    auto: &HashSet<u32>,
+    langs: &[String],
+    ver: u32,
+    vf_pf: u32,
+    buf: &[u8],
+    out: &mut impl Write,
+) -> std::io::Result<bool> {
+    let cache = resolver.cache;
+    let pkg = cache.ver_parent_pkg(ver);
+    let show_full = cfg.find_b("APT::Cache::ShowFull", false);
+    let cx = show_color(cfg);
+
+    // Index->Describe(true) for APT-Sources.
+    let Some(source_index_file) = index_describe(cfg, cache, origins, vf_pf) else {
+        eprintln!(
+            "E: Can not find indexfile for Package {} ({})",
+            cache.pkg_name(pkg).unwrap_or("?"),
+            cache.ver_str(ver).unwrap_or("")
+        );
+        return Ok(false);
+    };
+
+    let Some((entries, _sentinel)) = parse_tag_section(buf) else {
+        eprintln!("E: Internal Error, Unable to parse a package record");
+        return Ok(false);
+    };
+
+    let installed_size = {
+        let v = tag_find_ull(&entries, buf, b"Installed-Size");
+        if v > 0 {
+            format!("{}B", util::size_to_str(v as f64 * 1024.0))
+        } else {
+            "unknown".to_string()
+        }
+    };
+    let package_size = {
+        let v = tag_find_ull(&entries, buf, b"Size");
+        if v > 0 {
+            format!("{}B", util::size_to_str(v as f64))
+        } else {
+            "unknown".to_string()
+        }
+    };
+    let manual_installed = if cache.pkg_cur_ver(pkg) == ver {
+        Some(if auto.contains(&pkg) { "no" } else { "yes" })
+    } else {
+        None
+    };
+
+    let mut rw: Vec<RwTag> = Vec::new();
+    if !show_full {
+        for h in SUPPORTED_HASHES {
+            rw.push(RwTag::remove(h));
+        }
+        rw.push(RwTag::remove("Filename"));
+        rw.push(RwTag::remove("Multi-Arch"));
+        rw.push(RwTag::remove("Conffiles"));
+    }
+    rw.push(RwTag::remove("Architecture"));
+    rw.push(RwTag::remove("Description"));
+    rw.push(RwTag::remove("Description-md5"));
+    let pkg_name = color_wrap(&cx, &cx.package, pkg_fullname(cache, pkg).as_bytes());
+    rw.push(RwTag::rewrite(
+        "Package",
+        &String::from_utf8_lossy(&pkg_name),
+    ));
+    rw.push(RwTag::rewrite("Installed-Size", &installed_size));
+    rw.push(RwTag::remove("Size"));
+    rw.push(RwTag::rewrite("Download-Size", &package_size));
+    if let Some(m) = manual_installed {
+        rw.push(RwTag::rewrite("APT-Manual-Installed", m));
+    }
+    rw.push(RwTag::rewrite("APT-Sources", &source_index_file));
+    if show_full {
+        rw.push(RwTag::rewrite(
+            "APT-Pin",
+            &prefs.version_priority(cache, ver).to_string(),
+        ));
+        if get_candidate_ver(cache, prefs, pkg) == ver {
+            rw.push(RwTag::rewrite("APT-Candidate", "yes"));
+        }
+        let rel = pf_relstr(cache, vf_pf);
+        if cache.pf_flags(vf_pf) & sigmaos_apt_cache::cache::flag::NOT_SOURCE == 0
+            && !rel.is_empty()
+        {
+            rw.push(RwTag::rewrite("APT-Release", &rel));
+        }
+    }
+
+    tags_write(out, &entries, buf, &rw, &cx)?;
+
+    // Translated description trailer.
+    let desc = translated_description(cache, langs, ver);
+    if desc != 0 {
+        if let Some(&(dpf, doff)) = cache.desc_files(desc).first() {
+            if let Some(dbytes) = resolver.index_bytes(dpf) {
+                if let Some(dsec) = record_section(&dbytes, doff) {
+                    let stanza = String::from_utf8_lossy(dsec);
+                    let long = record_long_desc(&stanza, langs);
+                    let head = color_wrap(&cx, &cx.field, b"Description: ");
+                    out.write_all(&head)?;
+                    out.write_all(long.as_bytes())?;
+                }
+            }
+        }
+    }
+    out.write_all(b"\n\n")?;
+    Ok(true)
+}
+
 /// `AddIfVolatile` path test — args starting with '/', or exactly
 /// "."/".." or "./"/"../" prefixes, are file specs, not package names.
 fn is_volatile_arg(s: &str) -> bool {
@@ -1013,6 +1821,17 @@ fn cmd_show(args: &[String]) -> ExitCode {
     let show_virtuals = cfg.find_b("APT::Cache::ShowVirtuals", false);
     let show_ver = cfg.find_i("APT::Cache::Show::Version", 1);
     let langs = util::get_languages(&cfg, false);
+    // DisplayRecordV2 inputs, loaded lazily for Show::Version >= 2.
+    let origins = if show_ver >= 2 {
+        load_origin_map(o.sources_dir.as_ref())
+    } else {
+        std::collections::HashMap::new()
+    };
+    let auto = if show_ver >= 2 {
+        load_auto_installed(&cfg, &cache)
+    } else {
+        HashSet::new()
+    };
 
     let mut resolver = DepResolver::new(&cache, &cfg, &prefs);
     let mut query = DepQuery::default();
@@ -1082,9 +1901,22 @@ fn cmd_show(args: &[String]) -> ExitCode {
                 Err(_) => return fail("failed writing output"),
             }
         } else {
-            // DisplayRecordV2 (APT::Cache::Show::Version >= 2) is not
-            // yet ported — it needs the pkgTagSection rewrite engine.
-            return fail("APT::Cache::Show::Version > 1 is not supported");
+            match display_record_v2(
+                &mut resolver,
+                &cfg,
+                &prefs,
+                &origins,
+                &auto,
+                &langs,
+                ver,
+                pf,
+                section,
+                &mut out,
+            ) {
+                Ok(true) => {}
+                Ok(false) => return ExitCode::from(100),
+                Err(_) => return fail("failed writing output"),
+            }
         }
     }
     if out.flush().is_err() {
@@ -3038,5 +3870,89 @@ mod tests {
         for s in ["bash", ".foo", "..foo", "a/b", ""] {
             assert!(!is_volatile_arg(s), "{s}");
         }
+    }
+
+    const TEST_STANZA: &[u8] = b"Package: testpkg\nVersion: 1.0-1\nArchitecture: amd64\nInstalled-Size: 2048\nSize: 860123\nMD5sum: deadbeef\nDepends: libc6 (>= 2.38), zlib1g | libz\nDescription: short desc\n long line one\n long line two\nFilename: pool/main/t/testpkg_1.0-1_amd64.deb\n\n";
+
+    #[test]
+    fn parse_tag_section_collects_fields_and_sentinel() {
+        // Arrange + Act
+        let (entries, sentinel) = parse_tag_section(TEST_STANZA).unwrap();
+        // Assert: 9 fields; sentinel at the first '\n' of "\n\n".
+        assert_eq!(entries.len(), 9);
+        assert_eq!(&TEST_STANZA[sentinel..sentinel + 2], b"\n\n");
+        assert_eq!(entries[0].name(TEST_STANZA), b"Package");
+        assert_eq!(entries[8].name(TEST_STANZA), b"Filename");
+    }
+
+    #[test]
+    fn tag_find_returns_folded_and_last_duplicate_wins() {
+        // Arrange
+        let stanza = b"Package: a\nVersion: 1\nVersion: 2\nX-Custom: v\n\n";
+        let (entries, _) = parse_tag_section(stanza).unwrap();
+        // Act + Assert: known key exact, last occurrence wins.
+        assert_eq!(tag_find(&entries, stanza, b"Version"), Some(&b"2"[..]));
+        // Extension key matches case-insensitively.
+        assert_eq!(tag_find(&entries, stanza, b"x-custom"), Some(&b"v"[..]));
+        // Multiline value keeps interior newline+space.
+        let stanza2 = b"Description: first\n second\n\n";
+        let (e2, _) = parse_tag_section(stanza2).unwrap();
+        assert_eq!(
+            tag_find(&e2, stanza2, b"Description"),
+            Some(&b"first\n second"[..])
+        );
+    }
+
+    #[test]
+    fn tag_find_raw_keeps_leading_space_and_tag_find_ull_parses() {
+        // Arrange
+        let (entries, _) = parse_tag_section(TEST_STANZA).unwrap();
+        // Act + Assert: raw value includes the space after ':'.
+        assert_eq!(
+            tag_find_raw(&entries, TEST_STANZA, b"Installed-Size"),
+            Some(&b" 2048"[..])
+        );
+        assert_eq!(tag_find_ull(&entries, TEST_STANZA, b"Installed-Size"), 2048);
+        assert_eq!(tag_find_ull(&entries, TEST_STANZA, b"Size"), 860123);
+        assert_eq!(tag_find_ull(&entries, TEST_STANZA, b"Missing"), 0);
+    }
+
+    #[test]
+    fn tags_write_orders_rewrites_and_removes() {
+        // Arrange: V2-style rewrite list on the test stanza.
+        let (entries, _) = parse_tag_section(TEST_STANZA).unwrap();
+        let mut out = Vec::new();
+        let cx = ShowColor {
+            on: false,
+            field: Vec::new(),
+            package: Vec::new(),
+            neutral: Vec::new(),
+        };
+        let rw = vec![
+            RwTag::remove("MD5sum"),
+            RwTag::remove("Architecture"),
+            RwTag::remove("Description"),
+            RwTag::remove("Filename"),
+            RwTag::rewrite("Package", "testpkg:amd64"),
+            RwTag::rewrite("Installed-Size", "2,048 kB"),
+            RwTag::remove("Size"),
+            RwTag::rewrite("Download-Size", "860 kB"),
+            RwTag::rewrite("APT-Sources", "src desc"),
+        ];
+        // Act
+        tags_write(&mut out, &entries, TEST_STANZA, &rw, &cx).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        // Assert: Package rewritten+ordered first; hashes/arch/desc/
+        // filename/size removed; Download-Size + APT-Sources appended.
+        assert!(text.starts_with("Package: testpkg:amd64\nVersion: 1.0-1\n"));
+        assert!(!text.contains("MD5sum"));
+        assert!(!text.contains("Architecture:"));
+        assert!(!text.contains("Description:"));
+        assert!(!text.contains("Filename:"));
+        assert!(!text.contains("Size: 860123"));
+        assert!(text.contains("Installed-Size: 2,048 kB\n"));
+        assert!(text.contains("Download-Size: 860 kB\n"));
+        assert!(text.contains("Depends: libc6 (>= 2.38), zlib1g | libz\n"));
+        assert!(text.trim_end().ends_with("APT-Sources: src desc"));
     }
 }

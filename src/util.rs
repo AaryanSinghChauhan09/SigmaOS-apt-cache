@@ -623,8 +623,13 @@ pub fn size_to_str(size: f64) -> String {
             return format!("{} {}", grouped(int, &format!(".{frac}")), ext[i]);
         }
         if a < 10000.0 {
-            // "%.0f %c"
+            // "%.0f %c" — upstream strprintf streams the buffer as a
+            // C string, so Ext[0]=='\0' truncates the suffix: the
+            // result keeps the space but no unit character.
             let s = format!("{a:.0}");
+            if ext[i] == '\0' {
+                return format!("{} ", grouped(&s, ""));
+            }
             return format!("{} {}", grouped(&s, ""), ext[i]);
         }
         a /= 1000.0;
