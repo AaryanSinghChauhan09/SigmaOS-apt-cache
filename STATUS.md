@@ -89,9 +89,9 @@ systems:
 ## What's next
 
 - **Declared maturity:** `Implemented`
-- **Next milestone:** Hardware and runtime integration
-- **Test evidence:** Compiles and passes AAA unit tests; tests/build-deb.sh: dpkg-deb pack + --help
-- Declared next milestone: Hardware and runtime integration
+- **Next milestone:** apt-get-style install simulation (dep-graph traversal); show pkgcache-mode stanza fidelity; -o option support
+- **Test evidence:** cargo test (72 tests incl. pkgcache decode failure paths + XXH3 hash round-trip, stanza_at offsets, config parser, stanza_field tagfile-folding ports); verified live byte-identical to apt-cache 3.2.2 on a fresh pkgcache: depends/rdepends, madison, policy, showsrc, showpkg, unmet, pkgnames, stats, dump, dumpavail, dotty, search
+- Declared next milestone: apt-get-style install simulation (dep-graph traversal); show pkgcache-mode stanza fidelity; -o option support
 - Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
 - Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
 

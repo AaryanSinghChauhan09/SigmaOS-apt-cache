@@ -8,16 +8,16 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-apt-cache
 - **Description:** apt-cache package index: PackageRecord store with search/show queries plus pkgcache.bin decoder, apt Configuration parser, and apt-pkg helper ports.
-- **Implementation:** Rust — 12 source file(s), ~10130 LOC + 3 shell script(s), ~208 LOC
+- **Implementation:** Rust — 12 source file(s), ~10638 LOC + 3 shell script(s), ~208 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 2
-- **Last commit:** feat: depends/rdepends — ShowDepends port, byte-identical to apt-cache (2026-12-24)
-- **Working tree:** 1 uncommitted change(s)
+- **Last commit:** feat: search — apt Search() port, byte-identical to apt-cache (2026-12-24)
+- **Working tree:** clean
 
 ## Connection status
 
 - **Origin:** https://github.com/AaryanSinghChauhan09/SigmaOS-apt-cache.git
-- **Unpushed commits:** 1
+- **Unpushed commits:** 0
 - **Registry:** declared in COMPONENTS.toml
 - **Interconnect:** `tools-sigmaos.sh` present
 - **Provides:** sigmaos-apt-cache
@@ -26,9 +26,9 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 ## What's next
 
 - **Declared maturity:** `Implemented`
-- **Next milestone:** apt-get-style depends graph traversal; unmet-dependency reporting
-- **Test evidence:** cargo test (36 AAA tests incl. pkgcache decode failure paths + XXH3 hash round-trip, stanza_at offsets, config parser + system_config pkgInitConfig port); verified live against real /var/cache/apt/pkgcache.bin (apt 3.2.2): decode + integrity OK, --pkgcache search/show/stats returns 100584 deduped records with hydrated Filename/Size/SHA256/Depends
-- Declared next milestone: apt-get-style depends graph traversal; unmet-dependency reporting
+- **Next milestone:** apt-get-style install simulation (dep-graph traversal); show pkgcache-mode stanza fidelity; -o option support
+- **Test evidence:** cargo test (72 tests incl. pkgcache decode failure paths + XXH3 hash round-trip, stanza_at offsets, config parser, stanza_field tagfile-folding ports); verified live byte-identical to apt-cache 3.2.2 on a fresh pkgcache: depends/rdepends, madison, policy, showsrc, showpkg, unmet, pkgnames, stats, dump, dumpavail, dotty, search
+- Declared next milestone: apt-get-style install simulation (dep-graph traversal); show pkgcache-mode stanza fidelity; -o option support
 - Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
 - Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
 
