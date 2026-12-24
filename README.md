@@ -16,6 +16,8 @@ apt-cache pkgcache [FILE]                 # decode pkgcache.bin header + XXH3 in
     options: --arch ARCH, --apt-version VER
 apt-cache --pkgcache FILE search <query>  # query the binary cache instead of lists
 apt-cache --pkgcache FILE show <package>
+sigmaos-apt-cache depends <pkg>            # dep clauses over pkgcache.bin (all types)
+sigmaos-apt-cache rdepends <pkg>           # reverse dependencies over pkgcache.bin
 ```
 
 `--lists DIR` points at an alternate package-lists directory (default: the system apt lists). `pkgcache` reads the binary package cache directly (default `/var/cache/apt/pkgcache.bin`) and verifies its integrity hash when `--apt-version` is given. `--pkgcache FILE` answers `search`/`show`/`stats` from the decoded binary cache, hydrating each version's record from the index stanza it was parsed from — the same merged view apt-cache uses, deduplicated across index files. Output follows the reference tool's record format.

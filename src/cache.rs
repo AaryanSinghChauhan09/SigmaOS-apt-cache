@@ -204,6 +204,23 @@ pub const CUR_TRIGGERSAWAITED: u8 = 6;
 pub const CUR_TRIGGERSPENDING: u8 = 7;
 pub const CUR_INSTALLED: u8 = 8;
 
+// Dependency type names (pkgCache::DepType_NoL10n).
+pub const DEP_TYPE_NAMES: [&str; 10] = [
+    "",
+    "Depends",
+    "Pre-Depends",
+    "Suggests",
+    "Recommends",
+    "Conflicts",
+    "Replaces",
+    "Obsoletes",
+    "Breaks",
+    "Enhances",
+];
+
+// Compare operators (pkgCache::CompTypeDeb, low nibble of CompareOp).
+const COMP_OPS_DEB: [&str; 8] = ["", "<=", ">=", "<<", ">>", "=", "!=", ""];
+
 // Pkg flags.
 pub const PKG_FLAG_AUTO: u8 = 1 << 0;
 pub const PKG_FLAG_ESSENTIAL: u8 = 1 << 3;
@@ -730,6 +747,86 @@ impl Cache {
             let dd = self.u32(dep as usize * DEP_SZ + off::DEP_DATA);
             out.push((dep, dd));
             dep = self.u32(dep as usize * DEP_SZ + off::DEP_NEXT_REV);
+        }
+        out
+    }
+
+    /// Render one DependencyData as an `apt-cache depends` clause:
+    /// "name (rel version)". CompareOp's low nibble is the relation;
+    /// high bits (Or, MultiArchImplicit, ArchSpecific) are flags.
+    fn dep_clause(&self, dd: u32) -> Option<String> {
+        let name = self
+            .pkg_name(self.dd_package(dd))
+            .unwrap_or("?")
+            .to_string();
+        let ver = self.dd_version(dd).unwrap_or("");
+        let op = (self.dd_compare_op(dd) & 0x0F) as usize;
+        let rel = COMP_OPS_DEB.get(op).copied().unwrap_or("");
+        Some(if ver.is_empty() || rel.is_empty() {
+            name
+        } else {
+            format!("{name} ({rel} {ver})")
+        })
+    }
+
+    /// Group `(dep, depdata)` pairs into or-groups like
+    /// `DepIterator::GlobOr`: a DependencyData whose CompareOp carries
+    /// the `Or` bit (0x10) is an alternative of the previous clause.
+    /// Yields `(dep_type, rep_dep, clause)` — `rep_dep` is the group's
+    /// first Dependency record — with alternatives joined by " | ".
+    fn dep_groups(&self, pairs: &[(u32, u32)]) -> Vec<(u8, u32, String)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < pairs.len() {
+            let (dep0, dd0) = pairs[i];
+            let mut alts = Vec::new();
+            if let Some(c) = self.dep_clause(dd0) {
+                alts.push(c);
+            }
+            let mut j = i + 1;
+            while j < pairs.len() && (self.dd_compare_op(pairs[j].1) & 0x10) != 0 {
+                if let Some(c) = self.dep_clause(pairs[j].1) {
+                    alts.push(c);
+                }
+                j += 1;
+            }
+            if !alts.is_empty() {
+                out.push((self.dd_type(dd0), dep0, alts.join(" | ")));
+            }
+            i = j;
+        }
+        out
+    }
+
+    /// Dependency clauses of a version in DependsList order —
+    /// `(dep_type, rendered_clause)` pairs covering all dep types
+    /// (Depends, Pre-Depends, Recommends, ...), not just Depends.
+    pub fn ver_dep_clauses(&self, ver: u32) -> Vec<(u8, String)> {
+        self.dep_groups(&self.ver_deps(ver))
+            .into_iter()
+            .map(|(t, _dep, c)| (t, c))
+            .collect()
+    }
+
+    /// Reverse dependencies of a package as
+    /// `(dep_type, parent_pkg_name, parent_version, clause)` where the
+    /// clause is the parent's requirement on this package.
+    pub fn pkg_rdeps(&self, pkg: u32) -> Vec<(u8, String, String, String)> {
+        let mut out = Vec::new();
+        for (t, dep, clause) in self.dep_groups(&self.pkg_rev_deps(pkg)) {
+            let parent_ver = self.dep_parent_ver(dep);
+            let parent_pkg = if parent_ver != 0 {
+                self.ver_parent_pkg(parent_ver)
+            } else {
+                0
+            };
+            let pname = self.pkg_name(parent_pkg).unwrap_or("?").to_string();
+            let pver = if parent_ver != 0 {
+                self.ver_str(parent_ver).unwrap_or("").to_string()
+            } else {
+                String::new()
+            };
+            out.push((t, pname, pver, clause));
         }
         out
     }

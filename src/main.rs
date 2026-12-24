@@ -28,7 +28,8 @@ const USAGE: &str = "usage: apt-cache [--lists DIR] <command>\n\
          \x20 pkgcache [FILE]   decode pkgcache.bin (default: /var/cache/apt/pkgcache.bin)\n\
          \x20                   options: --arch ARCH, --apt-version VER (verify XXH3 hash)\n\
          \x20 global: --lists DIR, --pkgcache FILE (query binary cache instead of lists),\n\
-         \x20         --arch ARCH (native arch for pkgcache decode)";
+         \x20         --arch ARCH (native arch for pkgcache decode)\n\
+         \x20 pkgcache-native: depends <pkg>, rdepends <pkg> (uses pkgcache.bin)";
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -207,12 +208,109 @@ fn usage_code() -> ExitCode {
     ExitCode::from(2)
 }
 
+/// Shared option parsing for pkgcache-backed commands: `--pkgcache FILE`,
+/// `--arch ARCH`, plus positional args.
+fn parse_pkgcache_opts(args: &[String]) -> Result<(String, Option<String>, Vec<String>), ExitCode> {
+    let mut path = DEFAULT_PKCACHE.to_string();
+    let mut arch = None;
+    let mut pos = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--pkgcache" => match it.next() {
+                Some(p) => path = p.clone(),
+                None => return Err(fail("--pkgcache requires a file")),
+            },
+            "--arch" => match it.next() {
+                Some(v) => arch = Some(v.clone()),
+                None => return Err(fail("--arch requires a value")),
+            },
+            s if !s.starts_with('-') => pos.push(s.to_string()),
+            _ => {
+                eprintln!("apt-cache: unknown option: {a}");
+                return Err(usage_code());
+            }
+        }
+    }
+    Ok((path, arch, pos))
+}
+
+fn decode_pkgcache(
+    path: &str,
+    arch: Option<String>,
+) -> Result<sigmaos_apt_cache::cache::Cache, ExitCode> {
+    let mut cfg = Config::new();
+    cfg.set(
+        "APT::Architecture",
+        &arch.or_else(detect_arch).unwrap_or_default(),
+    );
+    sigmaos_apt_cache::cache::decode(path, &cfg)
+        .map_err(|e| fail(format!("cannot decode {path}: {e:?}")))
+}
+
+/// `apt-cache depends|rdepends <pkg>` over the pkgCache dep chains.
+fn cmd_dep_query(args: &[String], reverse: bool) -> ExitCode {
+    let (path, arch, pos) = match parse_pkgcache_opts(args) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let name = match pos.first() {
+        Some(n) => n.clone(),
+        None => return usage_code(),
+    };
+    let cache = match decode_pkgcache(&path, arch) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let grp = cache.find_grp(&name);
+    if grp == 0 {
+        return fail(format!("package not found: {name}"));
+    }
+    let mut pkg = cache.grp_first_pkg(grp);
+    let mut found = false;
+    while pkg != 0 {
+        // PKG_NEXT can cross groups on hash collisions — verify membership.
+        if cache.pkg_group(pkg) != grp {
+            break;
+        }
+        found = true;
+        let parch = cache.pkg_arch(pkg).unwrap_or("");
+        if reverse {
+            for (t, pname, pver, clause) in cache.pkg_rdeps(pkg) {
+                let tname = sigmaos_apt_cache::cache::DEP_TYPE_NAMES
+                    .get(t as usize)
+                    .copied()
+                    .unwrap_or("");
+                println!("{name} ({parch})");
+                println!("  {tname}: {pname} {pver} requires {clause}");
+            }
+        } else {
+            for ver in cache.pkg_versions(pkg) {
+                let vstr = cache.ver_str(ver).unwrap_or("");
+                println!("{name} {vstr} ({parch})");
+                for (t, clause) in cache.ver_dep_clauses(ver) {
+                    let tname = sigmaos_apt_cache::cache::DEP_TYPE_NAMES
+                        .get(t as usize)
+                        .copied()
+                        .unwrap_or("");
+                    println!("  {tname}: {clause}");
+                }
+            }
+        }
+        pkg = cache.grp_next_pkg(grp, pkg);
+    }
+    if !found {
+        return fail(format!("package not found: {name}"));
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         help();
     }
-    // `pkgcache` operates on pkgcache.bin directly — no lists dir needed.
+    // pkgcache-native commands decode pkgcache.bin directly — no lists dir.
     if let Some(pos) = args.iter().position(|a| a == "pkgcache") {
         let rest: Vec<String> = args[..pos]
             .iter()
@@ -225,6 +323,15 @@ fn main() -> ExitCode {
             return usage_code();
         }
         return cmd_pkgcache(&rest);
+    }
+    if let Some(cpos) = args
+        .iter()
+        .position(|a| a.as_str() == "depends" || a.as_str() == "rdepends")
+    {
+        let reverse = args[cpos] == "rdepends";
+        let mut rest = args.clone();
+        rest.remove(cpos);
+        return cmd_dep_query(&rest, reverse);
     }
     let (cache, rest) = match load_cache(&args) {
         Ok(v) => v,
