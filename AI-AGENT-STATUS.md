@@ -8,16 +8,16 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-apt-cache
 - **Description:** apt-cache package index: PackageRecord store with search/show queries plus pkgcache.bin decoder, apt Configuration parser, and apt-pkg helper ports.
-- **Implementation:** Rust — 8 source file(s), ~5422 LOC + 3 shell script(s), ~208 LOC
+- **Implementation:** Rust — 9 source file(s), ~6285 LOC + 3 shell script(s), ~208 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 2
-- **Last commit:** feat: madison + policy commands over pkgCache version files (2026-12-24)
+- **Last commit:** feat: apt_preferences pin priorities for policy (policy.cc port) (2026-12-24)
 - **Working tree:** clean
 
 ## Connection status
 
 - **Origin:** https://github.com/AaryanSinghChauhan09/SigmaOS-apt-cache.git
-- **Unpushed commits:** 5
+- **Unpushed commits:** 0
 - **Registry:** declared in COMPONENTS.toml
 - **Interconnect:** `tools-sigmaos.sh` present
 - **Provides:** sigmaos-apt-cache
@@ -26,9 +26,9 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 ## What's next
 
 - **Declared maturity:** `Implemented`
-- **Next milestone:** showsrc over SourceVersion records; apt_preferences pin priorities for policy
+- **Next milestone:** showsrc over SourceVersion records; sources.list URI fidelity for policy/madison origins
 - **Test evidence:** cargo test (36 AAA tests incl. pkgcache decode failure paths + XXH3 hash round-trip, stanza_at offsets, config parser + system_config pkgInitConfig port); verified live against real /var/cache/apt/pkgcache.bin (apt 3.2.2): decode + integrity OK, --pkgcache search/show/stats returns 100584 deduped records with hydrated Filename/Size/SHA256/Depends
-- Declared next milestone: showsrc over SourceVersion records; apt_preferences pin priorities for policy
+- Declared next milestone: showsrc over SourceVersion records; sources.list URI fidelity for policy/madison origins
 - Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
 - Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
 
