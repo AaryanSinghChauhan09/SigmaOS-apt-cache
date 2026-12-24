@@ -8,8 +8,8 @@
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-apt-cache` · Version `0.1.0` · Kind `package_manager` · Category `Package Management`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
-- **Test Evidence:** 56 tests (49 lib + 7 integration); pkgcache-native commands verified byte-identical to apt-cache 3.2.2 on live pkgcache.bin: depends, rdepends, madison, policy (with apt_preferences pins + sources.list origins), showsrc, showpkg, unmet (full 13167-line scan + named queries)
-- **Next Milestone:** dep-graph traversal commands (apt-get-style install simulation); remaining apt-cache subcommands (dumpavail, pkgnames, dotty, grep)
+- **Test Evidence:** 56 tests (49 lib + 7 integration); pkgcache-native commands verified byte-identical to apt-cache 3.2.2 on live pkgcache.bin: depends, rdepends, madison, policy (with apt_preferences pins + sources.list origins), showsrc, showpkg, unmet (full 13167-line scan + named queries), pkgnames, stats (full inventory + hash tables)
+- **Next Milestone:** dep-graph traversal commands (apt-get-style install simulation); remaining apt-cache subcommands (dumpavail, dotty, dump, grep)
 - **Primary Language & Build:** `Rust` (`Cargo.toml`)
 - **Codebase Footprint:** 8 source file(s), 1 dedicated test file(s), Unit/Inline Tests: Yes (25 lib + 7 integration)
 - **Rust Safety Guard:** Yes (`#![forbid(unsafe_code)]` present)

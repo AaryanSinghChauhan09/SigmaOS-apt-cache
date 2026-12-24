@@ -278,6 +278,8 @@ pub struct Cache {
     pub provides_count: u32,
     pub max_ver_file_size: u64,
     pub max_desc_file_size: u64,
+    /// DynamicMMap pools: (ItemSize, Start, Count) per pool.
+    pub pools: Vec<(u64, u64, u64)>,
     /// Strings for diagnostics.
     pub ver_sys_label: String,
     pub arch_string: String,
@@ -1268,8 +1270,16 @@ pub fn decode(path: &str, cfg: &Config) -> Result<Cache, CacheError> {
     o += 8;
     let max_desc_file_size = rd_u64(&data, o);
     o += 8;
-    // Pools: 26 * (ItemSize u64, Start u64, Count u64) — not needed for reads.
-    o += POOL_COUNT * 24;
+    // Pools: 26 * (ItemSize u64, Start u64, Count u64).
+    let mut pools = Vec::with_capacity(POOL_COUNT);
+    for _ in 0..POOL_COUNT {
+        pools.push((
+            rd_u64(&data, o),
+            rd_u64(&data, o + 8),
+            rd_u64(&data, o + 16),
+        ));
+        o += 24;
+    }
     let hash_table_size = rd_u32(&data, o);
     o += 4;
     let _expected_hash = rd_u32(&data, o);
@@ -1338,6 +1348,7 @@ pub fn decode(path: &str, cfg: &Config) -> Result<Cache, CacheError> {
         provides_count,
         max_ver_file_size,
         max_desc_file_size,
+        pools,
         ver_sys_label: vs_label,
         arch_string,
         archs_string,
@@ -1365,6 +1376,239 @@ impl Cache {
     pub fn verify_hash(&self, package_version: &str) -> bool {
         cache_hash(&self.data, package_version) == rd_u32(&self.data, 732)
     }
+
+    /// C-string length at a string-pool offset (`strlen(StrP + item)`).
+    fn cstr_len(&self, item: u32) -> usize {
+        let off = item as usize;
+        if off >= self.data.len() {
+            return 0;
+        }
+        self.data[off..]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.data.len() - off)
+    }
+
+    /// `apt-cache stats` — pkgCache inventory statistics (cmdline/
+    /// apt-cache.cc `Stats` port): counts, package classification,
+    /// string-pool size, slack space, and hash-table bucket stats.
+    pub fn stats(&self) -> CacheStats {
+        let mut st = CacheStats {
+            group_count: self.group_count as u64,
+            package_count: self.package_count as u64,
+            source_version_count: self.source_version_count as u64,
+            version_count: self.version_count as u64,
+            description_count: self.description_count as u64,
+            depends_count: self.depends_count as u64,
+            depends_data_count: self.depends_data_count as u64,
+            release_file_count: self.release_file_count as u64,
+            package_file_count: self.package_file_count as u64,
+            ver_file_count: self.ver_file_count as u64,
+            desc_file_count: self.desc_file_count as u64,
+            provides_count: self.provides_count as u64,
+            ..CacheStats::default()
+        };
+
+        // Package classification (Normal / virtual variants / Missing).
+        for pkg in self.all_pkgs() {
+            let has_vers = self.pkg_u32(pkg, off::PKG_VER_LIST) != 0;
+            let prv0 = self.pkg_u32(pkg, off::PKG_PROVIDES);
+            let has_prov = prv0 != 0;
+            if has_vers && !has_prov {
+                st.normal += 1;
+            } else if has_vers {
+                st.mixed_virtual += 1;
+            } else if has_prov {
+                // Single vs mixed virtual: exactly one Provides entry.
+                if self.pr(prv0, off::PRV_NEXT_PROVIDES) == 0 {
+                    st.single_virtual += 1;
+                } else {
+                    st.pure_virtual += 1;
+                }
+            } else {
+                st.missing += 1;
+            }
+        }
+
+        // Globbed strings: dedup by stringitem offset, size = strlen+1.
+        let mut items = std::collections::BTreeSet::new();
+        for grp in self.all_groups() {
+            items.insert(self.g(grp, off::GRP_NAME));
+        }
+        for pkg in self.all_pkgs() {
+            items.insert(self.p(pkg, off::PKG_ARCH));
+            for ver in self.pkg_versions(pkg) {
+                let vs = self.v(ver, off::VER_VER_STR);
+                if vs != 0 {
+                    items.insert(vs);
+                }
+                let sec = self.v(ver, off::VER_SECTION);
+                if sec != 0 {
+                    items.insert(sec);
+                }
+                let sv = self.v(ver, off::VER_SOURCE_VERSION);
+                items.insert(self.sv(sv, off::SV_VER_STR));
+                for (_dep, dd) in self.ver_deps(ver) {
+                    let dv = self.ddd(dd, off::DD_VERSION);
+                    if dv != 0 {
+                        items.insert(dv);
+                    }
+                }
+                for desc in self.ver_descs(ver) {
+                    items.insert(self.d(desc, off::DESC_MD5));
+                    items.insert(self.d(desc, off::DESC_LANG));
+                }
+            }
+            for prv in self.pkg_provides(pkg) {
+                let pv = self.pr(prv, off::PRV_PROVIDE_VERSION);
+                if pv != 0 {
+                    items.insert(pv);
+                }
+            }
+        }
+        for rls in self.rls_files() {
+            for f in [
+                off::RLS_FILE,
+                off::RLS_ARCHIVE,
+                off::RLS_CODENAME,
+                off::RLS_VERSION,
+                off::RLS_ORIGIN,
+                off::RLS_LABEL,
+                off::RLS_SITE,
+            ] {
+                items.insert(self.r(rls, f));
+            }
+        }
+        for pf in self.pkg_files() {
+            for f in [
+                off::PF_FILE,
+                off::PF_ARCH,
+                off::PF_COMPONENT,
+                off::PF_INDEX_TYPE,
+            ] {
+                items.insert(self.pf(pf, f));
+            }
+        }
+        st.globbed_strings = items.len() as u64;
+        st.globbed_bytes = items.iter().map(|&i| self.cstr_len(i) as u64 + 1).sum();
+
+        // Slack space: first 7 DynamicMMap pools.
+        st.slack = self
+            .pools
+            .iter()
+            .take(7)
+            .map(|(item_size, _start, count)| item_size * count)
+            .sum();
+
+        st.total = st.slack
+            + st.globbed_bytes
+            + st.group_count * GRP_SZ as u64
+            + st.package_count * PKG_SZ as u64
+            + st.version_count * (VER_SZ + EXTRA_SZ) as u64
+            + st.source_version_count * SRCVER_SZ as u64
+            + st.description_count * DESC_SZ as u64
+            + st.depends_count * DEP_SZ as u64
+            + st.depends_data_count * DEPDATA_SZ as u64
+            + st.release_file_count * RLS_SZ as u64
+            + st.package_file_count * PKGFILE_SZ as u64
+            + st.ver_file_count * VERFILE_SZ as u64
+            + st.desc_file_count * DESCFILE_SZ as u64
+            + st.provides_count * PRV_SZ as u64
+            + 2 * self.hash_table_size as u64 * 4; // 2 hash tables of map_id_t
+
+        st.pkg_hash = self.hash_stats(true);
+        st.grp_hash = self.hash_stats(false);
+        st
+    }
+
+    /// ShowHashTableStats port: bucket utilization for the package or
+    /// group hash table (`is_pkg` selects the table and next-field).
+    fn hash_stats(&self, is_pkg: bool) -> HashTableStats {
+        let buckets = self.hash_table_size as u64;
+        let (mut used, mut unused, mut entries, mut longest, mut shortest) =
+            (0u64, 0u64, 0u64, 0u64, buckets);
+        for b in 0..self.hash_table_size {
+            let mut cur = if is_pkg {
+                self.pkg_hash(b)
+            } else {
+                self.grp_hash(b)
+            };
+            if cur == 0 {
+                unused += 1;
+                continue;
+            }
+            used += 1;
+            let mut n = 0u64;
+            while cur != 0 {
+                n += 1;
+                cur = if is_pkg {
+                    self.pkg_u32(cur, off::PKG_NEXT)
+                } else {
+                    self.g(cur, off::GRP_NEXT)
+                };
+            }
+            entries += n;
+            longest = longest.max(n);
+            shortest = shortest.min(n);
+        }
+        HashTableStats {
+            buckets,
+            unused,
+            used,
+            utilization: if buckets == 0 {
+                0.0
+            } else {
+                100.0 * used as f64 / buckets as f64
+            },
+            avg_entries: if used == 0 {
+                0.0
+            } else {
+                entries as f64 / used as f64
+            },
+            longest,
+            shortest: if used == 0 { 0 } else { shortest },
+        }
+    }
+}
+
+/// `apt-cache stats` aggregate (Stats port).
+#[derive(Default)]
+pub struct CacheStats {
+    pub group_count: u64,
+    pub package_count: u64,
+    pub normal: u64,
+    pub pure_virtual: u64,
+    pub single_virtual: u64,
+    pub mixed_virtual: u64,
+    pub missing: u64,
+    pub source_version_count: u64,
+    pub version_count: u64,
+    pub description_count: u64,
+    pub depends_count: u64,
+    pub depends_data_count: u64,
+    pub release_file_count: u64,
+    pub package_file_count: u64,
+    pub ver_file_count: u64,
+    pub desc_file_count: u64,
+    pub provides_count: u64,
+    pub globbed_strings: u64,
+    pub globbed_bytes: u64,
+    pub slack: u64,
+    pub total: u64,
+    pub pkg_hash: HashTableStats,
+    pub grp_hash: HashTableStats,
+}
+
+/// ShowHashTableStats result.
+#[derive(Default)]
+pub struct HashTableStats {
+    pub buckets: u64,
+    pub unused: u64,
+    pub used: u64,
+    pub utilization: f64,
+    pub avg_entries: f64,
+    pub longest: u64,
+    pub shortest: u64,
 }
 
 #[cfg(test)]
@@ -1465,6 +1709,7 @@ mod tests {
             provides_count: 0,
             max_ver_file_size: 0,
             max_desc_file_size: 0,
+            pools: Vec::new(),
             ver_sys_label: String::new(),
             arch_string: String::new(),
             archs_string: String::new(),

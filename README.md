@@ -12,6 +12,8 @@
 apt-cache [--lists DIR] search <query>   # substring search over name+description
 apt-cache [--lists DIR] show <package>    # show package record(s)
 apt-cache [--lists DIR] stats             # cache statistics
+apt-cache --pkgcache FILE stats           # full pkgCache stats (real apt behavior)
+apt-cache --lists DIR stats               # record count from lists indexes
 apt-cache pkgcache [FILE]                 # decode pkgcache.bin header + XXH3 integrity
     options: --arch ARCH, --apt-version VER
 apt-cache --pkgcache FILE search <query>  # query the binary cache instead of lists
@@ -25,6 +27,7 @@ sigmaos-apt-cache showpkg <pkg> [<pkg>...] # DumpPackage port: versions, desc la
 sigmaos-apt-cache showsrc <pkg>            # source records from Sources indexes
 sigmaos-apt-cache unmet [pkg...]           # unmet dependency report (all versions,
                                            # or candidate versions of named pkgs)
+sigmaos-apt-cache pkgnames [prefix]        # package names in pkgCache order
 # policy honors apt_preferences pins (/etc/apt/preferences*);
 # override with --preferences FILE or disable with --no-preferences
 # origins resolve via sources.list parsing; --sources DIR overrides /etc/apt

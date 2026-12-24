@@ -590,3 +590,45 @@ pub fn native_arch() -> Option<String> {
         .to_string(),
     )
 }
+
+/// `SizeToStr` (apt-pkg/contrib/strutl.cc) — human-readable size with
+/// `,` thousands separators and k/M/G/T/P/E/Z/Y suffixes (÷1000 steps).
+pub fn size_to_str(size: f64) -> String {
+    /// `%'` flag: insert `,` every three integer digits.
+    fn grouped(int_part: &str, frac: &str) -> String {
+        let (neg, digits) = match int_part.strip_prefix('-') {
+            Some(d) => ("-", d),
+            None => ("", int_part),
+        };
+        let mut out = String::with_capacity(int_part.len() + 8);
+        out.push_str(neg);
+        for (i, c) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i) % 3 == 0 {
+                out.push(',');
+            }
+            out.push(c);
+        }
+        out.push_str(frac);
+        out
+    }
+
+    let ext = ['\0', 'k', 'M', 'G', 'T', 'P', 'E', 'Z', 'Y'];
+    let mut a = size.abs();
+    let mut i = 0usize;
+    while i <= 8 {
+        if a < 100.0 && i != 0 {
+            // "%.1f %c"
+            let s = format!("{a:.1}");
+            let (int, frac) = s.split_once('.').unwrap_or((&s, ""));
+            return format!("{} {}", grouped(int, &format!(".{frac}")), ext[i]);
+        }
+        if a < 10000.0 {
+            // "%.0f %c"
+            let s = format!("{a:.0}");
+            return format!("{} {}", grouped(&s, ""), ext[i]);
+        }
+        a /= 1000.0;
+        i += 1;
+    }
+    String::new()
+}

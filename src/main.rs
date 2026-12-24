@@ -30,7 +30,7 @@ const USAGE: &str = "usage: apt-cache [--lists DIR] <command>\n\
          \x20 global: --lists DIR, --pkgcache FILE (query binary cache instead of lists),\n\
          \x20         --arch ARCH (native arch for pkgcache decode)\n\
          \x20 pkgcache-native: depends <pkg>, rdepends <pkg>, madison <pkg>, policy <pkg>,\n\
-         \x20                   showpkg <pkg> [<pkg>...], unmet [pkg...]\n\
+         \x20                   showpkg <pkg> [<pkg>...], unmet [pkg...], pkgnames [prefix]\n\
          \x20                   policy options: --preferences FILE (repeatable),\n\
          \x20                   --no-preferences (ignore /etc/apt/preferences*)";
 
@@ -512,6 +512,36 @@ fn candidate_version(
         .unwrap_or(0)
 }
 
+/// `apt-cache pkgnames [prefix]` — ShowPkgNames port: group names in
+/// pkgCache order, optional prefix match, skipping groups whose first
+/// package has no versions (unless APT::Cache::AllNames).
+fn cmd_pkgnames(args: &[String]) -> ExitCode {
+    let o = match parse_pkgcache_opts(args) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let (path, arch, pos) = (o.pkgcache, o.arch, o.pos);
+    let prefix = pos.first().map(String::as_str).unwrap_or("");
+    let cache = match decode_pkgcache(&path, arch) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let all_names = config::system_config().find_b("APT::Cache::AllNames", false);
+    for grp in cache.all_groups() {
+        if !all_names {
+            let pkg = cache.grp_first_pkg(grp);
+            if pkg == 0 || cache.pkg_versions(pkg).is_empty() {
+                continue;
+            }
+        }
+        let name = cache.grp_name(grp).unwrap_or("");
+        if prefix.is_empty() || name.starts_with(prefix) {
+            println!("{name}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// `apt-cache unmet [pkg...]` — ShowUnMet port: reports or-groups
 /// with no satisfying target. No args scans every version of every
 /// package; with args only each package's candidate version.
@@ -595,6 +625,121 @@ fn cmd_unmet(args: &[String]) -> ExitCode {
             println!(" {}: {}", dep_type_name(end_type), rendered);
         }
     }
+    ExitCode::SUCCESS
+}
+
+/// C++ iostream default formatting (`cout << double`) — 6 significant
+/// digits, `%g`-style.
+fn fmt_g6(v: f64) -> String {
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    let exp = v.abs().log10().floor() as i32;
+    let decimals = (5 - exp).max(0) as usize;
+    let mut s = format!("{:.*}", decimals, v);
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    s
+}
+
+fn print_hash_stats(label: &str, h: &sigmaos_apt_cache::cache::HashTableStats) {
+    println!("Total buckets in {label}: {}", h.buckets);
+    println!("  Unused: {}", h.unused);
+    println!("  Used: {}", h.used);
+    println!("  Utilization: {}%", fmt_g6(h.utilization));
+    println!("  Average entries: {}", fmt_g6(h.avg_entries));
+    println!("  Longest: {}", h.longest);
+    println!("  Shortest: {}", h.shortest);
+}
+
+/// `apt-cache stats` — Stats port over the decoded pkgcache.
+fn cmd_stats(args: &[String]) -> ExitCode {
+    let o = match parse_pkgcache_opts(args) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    if !o.pos.is_empty() {
+        return fail("apt-cache stats does not take any arguments");
+    }
+    let cache = match decode_pkgcache(&o.pkgcache, o.arch) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let st = cache.stats();
+    use sigmaos_apt_cache::cache::*;
+    use sigmaos_apt_cache::util::size_to_str;
+    println!(
+        "Total package names: {} ({})",
+        st.group_count,
+        size_to_str(st.group_count as f64 * GRP_SZ as f64)
+    );
+    println!(
+        "Total package structures: {} ({})",
+        st.package_count,
+        size_to_str(st.package_count as f64 * PKG_SZ as f64)
+    );
+    println!("  Normal packages: {}", st.normal);
+    println!("  Pure virtual packages: {}", st.pure_virtual);
+    println!("  Single virtual packages: {}", st.single_virtual);
+    println!("  Mixed virtual packages: {}", st.mixed_virtual);
+    println!("  Missing: {}", st.missing);
+    println!(
+        "Total distinct source versions: {} ({})",
+        st.source_version_count,
+        size_to_str(st.source_version_count as f64 * SRCVER_SZ as f64)
+    );
+    println!(
+        "Total distinct versions: {} ({})",
+        st.version_count,
+        size_to_str(st.version_count as f64 * (VER_SZ + EXTRA_SZ) as f64)
+    );
+    println!(
+        "Total distinct descriptions: {} ({})",
+        st.description_count,
+        size_to_str(st.description_count as f64 * DESC_SZ as f64)
+    );
+    println!(
+        "Total dependencies: {}/{} ({})",
+        st.depends_count,
+        st.depends_data_count,
+        size_to_str(
+            st.depends_count as f64 * DEP_SZ as f64
+                + st.depends_data_count as f64 * DEPDATA_SZ as f64
+        )
+    );
+    println!(
+        "Total ver/file relations: {} ({})",
+        st.ver_file_count,
+        size_to_str(st.ver_file_count as f64 * VERFILE_SZ as f64)
+    );
+    println!(
+        "Total Desc/File relations: {} ({})",
+        st.desc_file_count,
+        size_to_str(st.desc_file_count as f64 * DESCFILE_SZ as f64)
+    );
+    println!(
+        "Total Provides mappings: {} ({})",
+        st.provides_count,
+        size_to_str(st.provides_count as f64 * PRV_SZ as f64)
+    );
+    println!(
+        "Total globbed strings: {} ({})",
+        st.globbed_strings,
+        size_to_str(st.globbed_bytes as f64)
+    );
+    println!("Total slack space: {}", size_to_str(st.slack as f64));
+    println!(
+        "Total space accounted for: {}",
+        size_to_str(st.total as f64)
+    );
+    print_hash_stats("PkgHashTable", &st.pkg_hash);
+    print_hash_stats("GrpHashTable", &st.grp_hash);
     ExitCode::SUCCESS
 }
 
@@ -894,7 +1039,7 @@ fn main() -> ExitCode {
     if let Some(cpos) = args.iter().position(|a| {
         matches!(
             a.as_str(),
-            "depends" | "rdepends" | "madison" | "policy" | "showpkg" | "unmet"
+            "depends" | "rdepends" | "madison" | "policy" | "showpkg" | "unmet" | "pkgnames"
         )
     }) {
         let cmd = args[cpos].clone();
@@ -906,8 +1051,18 @@ fn main() -> ExitCode {
             "policy" => cmd_policy(&rest),
             "showpkg" => cmd_showpkg(&rest),
             "unmet" => cmd_unmet(&rest),
+            "pkgnames" => cmd_pkgnames(&rest),
             _ => cmd_dep_query(&rest, false),
         };
+    }
+    // `apt-cache stats` reads pkgcache.bin (like real apt); the
+    // lists-mode record count remains available via `--lists DIR`.
+    if args.iter().any(|a| a == "stats") && !args.iter().any(|a| a == "--lists") {
+        let mut rest = args.clone();
+        if let Some(p) = rest.iter().position(|a| a == "stats") {
+            rest.remove(p);
+        }
+        return cmd_stats(&rest);
     }
     let (cache, rest) = match load_cache(&args) {
         Ok(v) => v,
