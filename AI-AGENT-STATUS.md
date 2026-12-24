@@ -8,16 +8,16 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-apt-cache
 - **Description:** apt-cache package index: PackageRecord store with search/show queries plus pkgcache.bin decoder, apt Configuration parser, and apt-pkg helper ports.
-- **Implementation:** Rust — 11 source file(s), ~8291 LOC + 3 shell script(s), ~208 LOC
+- **Implementation:** Rust — 12 source file(s), ~10130 LOC + 3 shell script(s), ~208 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 2
-- **Last commit:** skills: add 10-distro parity benchmarks (2026-12-24)
-- **Working tree:** 4 uncommitted change(s)
+- **Last commit:** feat: depends/rdepends — ShowDepends port, byte-identical to apt-cache (2026-12-24)
+- **Working tree:** 1 uncommitted change(s)
 
 ## Connection status
 
 - **Origin:** https://github.com/AaryanSinghChauhan09/SigmaOS-apt-cache.git
-- **Unpushed commits:** 0
+- **Unpushed commits:** 1
 - **Registry:** declared in COMPONENTS.toml
 - **Interconnect:** `tools-sigmaos.sh` present
 - **Provides:** sigmaos-apt-cache
