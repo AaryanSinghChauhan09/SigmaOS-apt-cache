@@ -8,9 +8,11 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use sigmaos_apt_cache::config::Config;
 use sigmaos_apt_cache::{load_dir, PackageCache};
 
 const DEFAULT_LISTS: &str = "/var/lib/apt/lists";
+const DEFAULT_PKCACHE: &str = "/var/cache/apt/pkgcache.bin";
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("apt-cache: {msg}");
@@ -22,7 +24,9 @@ const USAGE: &str = "usage: apt-cache [--lists DIR] <command>\n\
          commands:\n\
          \x20 search <query>   substring search over name+description\n\
          \x20 show <package>    show package record(s)\n\
-         \x20 stats             cache statistics";
+         \x20 stats             cache statistics\n\
+         \x20 pkgcache [FILE]   decode pkgcache.bin (default: /var/cache/apt/pkgcache.bin)\n\
+         \x20                   options: --arch ARCH, --apt-version VER (verify XXH3 hash)";
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -77,10 +81,125 @@ fn print_record(rec: &sigmaos_apt_cache::PackageRecord) {
     println!();
 }
 
+/// Detect the native dpkg architecture (`dpkg --print-architecture`,
+/// uname fallback) for the pkgcache decode-time arch check.
+fn detect_arch() -> Option<String> {
+    if let Ok(out) = std::process::Command::new("dpkg")
+        .args(["--print-architecture"])
+        .output()
+    {
+        if out.status.success() {
+            let a = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !a.is_empty() {
+                return Some(a);
+            }
+        }
+    }
+    match std::env::consts::ARCH {
+        "x86_64" => Some("amd64".into()),
+        "aarch64" => Some("arm64".into()),
+        "arm" => Some("armhf".into()),
+        other => Some(other.to_string()),
+    }
+}
+
+/// `apt-cache pkgcache` — decode pkgcache.bin header + integrity hash.
+fn cmd_pkgcache(args: &[String]) -> ExitCode {
+    let mut path = PathBuf::from(DEFAULT_PKCACHE);
+    let mut have_path = false;
+    let mut arch: Option<String> = None;
+    let mut apt_version: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--arch" => match it.next() {
+                Some(v) => arch = Some(v.clone()),
+                None => return fail("--arch requires a value"),
+            },
+            "--apt-version" => match it.next() {
+                Some(v) => apt_version = Some(v.clone()),
+                None => return fail("--apt-version requires a value"),
+            },
+            s if !s.starts_with('-') && !have_path => {
+                path = PathBuf::from(s);
+                have_path = true;
+            }
+            s if !s.starts_with('-') => {
+                eprintln!("apt-cache: unexpected argument: {s}");
+                return usage_code();
+            }
+            _ => {
+                eprintln!("apt-cache: unknown option: {a}");
+                return usage_code();
+            }
+        }
+    }
+    let mut cfg = Config::new();
+    cfg.set(
+        "APT::Architecture",
+        &arch.or_else(detect_arch).unwrap_or_default(),
+    );
+    let cache = match sigmaos_apt_cache::cache::decode(&path.to_string_lossy(), &cfg) {
+        Ok(c) => c,
+        Err(e) => return fail(format!("{}: {e:?}", path.display())),
+    };
+    println!("pkgcache: {}", path.display());
+    println!("  version system: {}", cache.ver_sys_label);
+    println!(
+        "  architecture: {} ({})",
+        cache.arch_string, cache.archs_string
+    );
+    println!("  groups: {}", cache.group_count);
+    println!("  packages: {}", cache.package_count);
+    println!("  versions: {}", cache.version_count);
+    println!("  source versions: {}", cache.source_version_count);
+    println!("  descriptions: {}", cache.description_count);
+    println!(
+        "  depends: {} (+ {} data)",
+        cache.depends_count, cache.depends_data_count
+    );
+    println!("  release files: {}", cache.release_file_count);
+    println!("  package files: {}", cache.package_file_count);
+    println!("  version files: {}", cache.ver_file_count);
+    println!("  description files: {}", cache.desc_file_count);
+    println!("  provides: {}", cache.provides_count);
+    match apt_version {
+        Some(v) => {
+            if cache.verify_hash(&v) {
+                println!("  integrity: OK (apt {v})");
+            } else {
+                println!("  integrity: FAILED (apt {v})");
+                return ExitCode::FAILURE;
+            }
+        }
+        None => println!("  integrity: not checked (pass --apt-version)"),
+    }
+    ExitCode::SUCCESS
+}
+
+fn usage_code() -> ExitCode {
+    eprintln!("{USAGE}");
+    ExitCode::from(2)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         help();
+    }
+    // `pkgcache` operates on pkgcache.bin directly — no lists dir needed.
+    if let Some(pos) = args.iter().position(|a| a == "pkgcache") {
+        let rest: Vec<String> = args[..pos]
+            .iter()
+            .chain(args[pos + 1..].iter())
+            .cloned()
+            .collect();
+        // Reject a stray --lists flag for this subcommand.
+        if args[..pos].iter().any(|a| a == "--lists") {
+            eprintln!("apt-cache: --lists does not apply to pkgcache");
+            return usage_code();
+        }
+        return cmd_pkgcache(&rest);
     }
     let (cache, rest) = match load_cache(&args) {
         Ok(v) => v,

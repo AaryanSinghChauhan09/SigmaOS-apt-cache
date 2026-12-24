@@ -4,16 +4,16 @@
 
 ## 1. Current Working Status
 
-- **Description:** apt-cache package index: PackageRecord store with search/show queries.
+- **Description:** apt-cache package index: PackageRecord store with search/show queries, pkgcache.bin decoder, and apt Configuration parser ports.
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-apt-cache` · Version `0.1.0` · Kind `package_manager` · Category `Package Management`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
-- **Test Evidence:** Compiles and passes AAA unit tests
-- **Next Milestone:** Hardware and runtime integration
+- **Test Evidence:** 32 AAA tests (pkgcache decode failure paths, XXH3 hash round-trip, config parser); verified live against real pkgcache.bin (apt 3.2.2), integrity OK
+- **Next Milestone:** pkgCache iterator layer (grp/pkg/ver/desc lookups) wired to search/show
 - **Primary Language & Build:** `Rust` (`Cargo.toml`)
-- **Codebase Footprint:** 5 source file(s), 566 non-empty LOC, 1 dedicated test file(s), Unit/Inline Tests: Yes
+- **Codebase Footprint:** 8 source file(s), 1 dedicated test file(s), Unit/Inline Tests: Yes (25 lib + 7 integration)
 - **Rust Safety Guard:** Yes (`#![forbid(unsafe_code)]` present)
-- **Cargo Crates:** `flate2`, `xz2`, `zstd`
+- **Cargo Crates:** `flate2`, `twox-hash`, `xz2`, `zstd`
 - **CI Workflows:** `ci.yml`, `component-ci.yml`
 - **Git State:** Branch `main` · Remote `https://github.com/AaryanSinghChauhan09/SigmaOS-apt-cache.git` · Last Commit: `cd9ed85 (2026-12-08) chore: forbid unsafe_code at crate roots` · Dirty Paths: 2
 

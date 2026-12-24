@@ -3,7 +3,7 @@ name = "SigmaOS-apt-cache"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "apt-cache package index: PackageRecord store with search/show queries."
+description = "apt-cache package index: PackageRecord store with search/show queries plus pkgcache.bin decoder, apt Configuration parser, and apt-pkg helper ports."
 license = "GPL-3.0-or-later"
 upstream = []
 
@@ -13,5 +13,5 @@ depends_on = []
 
 [maturity]
 status = "Implemented"
-test_evidence = "Compiles and passes AAA unit tests; tests/build-deb.sh: dpkg-deb pack + --help"
-next_milestone = "Hardware and runtime integration"
+test_evidence = "cargo test (32 AAA tests incl. pkgcache decode failure paths + XXH3 hash round-trip, config parser); verified live against real /var/cache/apt/pkgcache.bin (apt 3.2.2): all header counts decoded, integrity OK"
+next_milestone = "pkgCache iterator layer (grp/pkg/ver/desc lookups) wired to search/show"

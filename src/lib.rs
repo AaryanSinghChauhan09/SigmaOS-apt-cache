@@ -8,8 +8,16 @@
 
 use std::fmt;
 
+/// pkgcache.bin on-disk cache decoder (apt-pkg/pkgcache.cc port).
+pub mod cache;
+/// apt `Configuration` tree + `ReadConfigFile` parser port.
+pub mod config;
+/// Builtin apt configuration operation tables (apt 3.2.2 init ops).
+pub mod defaults;
 /// APT package-list index loading (`Packages` files, incl. compressed).
 pub mod lists;
+/// apt-pkg helper ports: fnmatch, arch specs, language/variant lists.
+pub mod util;
 
 pub use lists::{load_dir, parse_packages, ListsError};
 
