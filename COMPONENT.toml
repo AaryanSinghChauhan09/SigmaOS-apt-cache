@@ -13,5 +13,5 @@ depends_on = []
 
 [maturity]
 status = "Implemented"
-test_evidence = "cargo test (32 AAA tests incl. pkgcache decode failure paths + XXH3 hash round-trip, config parser); verified live against real /var/cache/apt/pkgcache.bin (apt 3.2.2): all header counts decoded, integrity OK"
-next_milestone = "pkgCache iterator layer (grp/pkg/ver/desc lookups) wired to search/show"
+test_evidence = "cargo test (34 AAA tests incl. pkgcache decode failure paths + XXH3 hash round-trip, stanza_at offsets, config parser); verified live against real /var/cache/apt/pkgcache.bin (apt 3.2.2): decode + integrity OK, --pkgcache search/show/stats returns 100584 deduped records with hydrated Filename/Size/SHA256/Depends"
+next_milestone = "Dependency/reverse-dependency queries over pkgCache dep chains; config-file-driven defaults"

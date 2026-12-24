@@ -21,6 +21,49 @@ pub mod util;
 
 pub use lists::{load_dir, parse_packages, ListsError};
 
+/// Build a `PackageCache` from a decoded pkgcache.bin image.
+///
+/// Iterates every package version in the cache and hydrates each record
+/// from the index stanza it was parsed from (the Version's VerFile →
+/// PackageFile → file-offset chain). Index files are decompressed once
+/// per path and cached for the duration of the load. When the
+/// referenced file is unreadable or the stanza cannot be parsed, a
+/// minimal record (name + version) is emitted so queries still work.
+pub fn from_pkgcache(cache: &cache::Cache) -> PackageCache {
+    let mut files: std::collections::HashMap<String, Option<Vec<u8>>> =
+        std::collections::HashMap::new();
+    let mut records = Vec::new();
+    for pkg in cache.all_pkgs() {
+        let Some(name) = cache.pkg_name(pkg).map(str::to_string) else {
+            continue;
+        };
+        for ver in cache.pkg_versions(pkg) {
+            let version = cache.ver_str(ver).unwrap_or("").to_string();
+            if version.is_empty() {
+                continue;
+            }
+            let rec = cache
+                .ver_files(ver)
+                .first()
+                .and_then(|(pf, off)| {
+                    let path = cache.pf_file_name(*pf)?;
+                    let bytes = files
+                        .entry(path.to_string())
+                        .or_insert_with(|| lists::decompress(std::path::Path::new(path)).ok())
+                        .as_ref()?;
+                    lists::stanza_at_bytes(bytes, *off)
+                })
+                .or_else(|| PackageRecord::new(&name, &version, "").ok());
+            if let Some(rec) = rec {
+                records.push(rec);
+            }
+        }
+    }
+    let mut c = PackageCache::new();
+    c.load(records);
+    c
+}
+
 /// Errors querying the cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheError {

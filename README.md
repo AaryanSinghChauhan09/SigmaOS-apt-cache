@@ -14,9 +14,11 @@ apt-cache [--lists DIR] show <package>    # show package record(s)
 apt-cache [--lists DIR] stats             # cache statistics
 apt-cache pkgcache [FILE]                 # decode pkgcache.bin header + XXH3 integrity
     options: --arch ARCH, --apt-version VER
+apt-cache --pkgcache FILE search <query>  # query the binary cache instead of lists
+apt-cache --pkgcache FILE show <package>
 ```
 
-`--lists DIR` points at an alternate package-lists directory (default: the system apt lists). `pkgcache` reads the binary package cache directly (default `/var/cache/apt/pkgcache.bin`) and verifies its integrity hash when `--apt-version` is given. Output follows the reference tool's record format.
+`--lists DIR` points at an alternate package-lists directory (default: the system apt lists). `pkgcache` reads the binary package cache directly (default `/var/cache/apt/pkgcache.bin`) and verifies its integrity hash when `--apt-version` is given. `--pkgcache FILE` answers `search`/`show`/`stats` from the decoded binary cache, hydrating each version's record from the index stanza it was parsed from — the same merged view apt-cache uses, deduplicated across index files. Output follows the reference tool's record format.
 
 The crate also exposes library ports of apt internals: `cache` (pkgcache.bin
 decoder), `config` (apt Configuration tree + `ReadConfigFile` parser),

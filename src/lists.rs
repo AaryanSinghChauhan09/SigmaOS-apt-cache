@@ -145,6 +145,29 @@ pub fn parse_packages(text: &str) -> Vec<PackageRecord> {
     text.split("\n\n").filter_map(record_from_stanza).collect()
 }
 
+/// Parse the single deb822 stanza beginning at byte `offset` of
+/// already-decompressed index content.
+pub fn stanza_at_bytes(bytes: &[u8], offset: u64) -> Option<PackageRecord> {
+    let start = offset as usize;
+    if start >= bytes.len() {
+        return None;
+    }
+    let end = bytes[start..]
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|i| start + i + 2)
+        .unwrap_or(bytes.len());
+    let text = String::from_utf8_lossy(&bytes[start..end]);
+    record_from_stanza(&text)
+}
+
+/// Parse the single deb822 stanza beginning at byte `offset` of an
+/// (optionally compressed) index file. Returns `None` when the offset
+/// is past EOF or the stanza lacks `Package`/`Version` fields.
+pub fn stanza_at(path: &Path, offset: u64) -> Result<Option<PackageRecord>, ListsError> {
+    Ok(stanza_at_bytes(&decompress(path)?, offset))
+}
+
 /// Load every `Packages` index under `dir` into a `PackageCache`.
 /// Returns `ListsError::Empty` when no index files exist.
 pub fn load_dir(dir: &Path) -> Result<PackageCache, ListsError> {
@@ -263,5 +286,31 @@ Description: Vi IMproved\n\
         let recs = parse_packages("Package: x\n\nPackage: y\nVersion: 1\nDescription: d\n\n");
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].name, "y");
+    }
+
+    #[test]
+    fn stanza_at_bytes_reads_single_record() {
+        // Arrange: two stanzas; offset of the second is computed, not hardcoded.
+        let first = "Package: one\nVersion: 1.0\nDescription: first\n\n";
+        let second = "Package: two\nVersion: 2.0\nDescription: second\nFilename: pool/t.deb\n\n";
+        let mut data = String::from(first);
+        let off = data.len() as u64;
+        data.push_str(second);
+        // Act
+        let rec = stanza_at_bytes(data.as_bytes(), off).unwrap();
+        // Assert
+        assert_eq!(rec.name, "two");
+        assert_eq!(rec.version, "2.0");
+        assert_eq!(rec.filename.as_deref(), Some("pool/t.deb"));
+    }
+
+    #[test]
+    fn stanza_at_bytes_eof_and_garbage_fail_soft() {
+        // Arrange
+        let data = b"Package: p\nVersion: 1\nDescription: d\n";
+        // Act + Assert: past-EOF offset → None; mid-file offset at a
+        // non-stanza boundary → None (no Package/Version fields).
+        assert!(stanza_at_bytes(data, data.len() as u64 + 1).is_none());
+        assert!(stanza_at_bytes(data, 3).is_none());
     }
 }

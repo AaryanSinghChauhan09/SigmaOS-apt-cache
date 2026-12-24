@@ -26,7 +26,9 @@ const USAGE: &str = "usage: apt-cache [--lists DIR] <command>\n\
          \x20 show <package>    show package record(s)\n\
          \x20 stats             cache statistics\n\
          \x20 pkgcache [FILE]   decode pkgcache.bin (default: /var/cache/apt/pkgcache.bin)\n\
-         \x20                   options: --arch ARCH, --apt-version VER (verify XXH3 hash)";
+         \x20                   options: --arch ARCH, --apt-version VER (verify XXH3 hash)\n\
+         \x20 global: --lists DIR, --pkgcache FILE (query binary cache instead of lists),\n\
+         \x20         --arch ARCH (native arch for pkgcache decode)";
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -42,20 +44,43 @@ fn load_cache(args: &[String]) -> Result<(PackageCache, Vec<String>), ExitCode> 
     let mut lists_dir = std::env::var("SIGMAOS_APT_LISTS")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(DEFAULT_LISTS));
+    let mut pkgcache: Option<String> = None;
+    let mut arch: Option<String> = None;
     let mut rest: Vec<String> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        if a == "--lists" {
-            match it.next() {
+        match a.as_str() {
+            "--lists" => match it.next() {
                 Some(d) => lists_dir = PathBuf::from(d),
                 None => return Err(fail("--lists requires a directory")),
-            }
-        } else {
-            rest.push(a.clone());
+            },
+            "--pkgcache" => match it.next() {
+                Some(p) => pkgcache = Some(p.clone()),
+                None => return Err(fail("--pkgcache requires a file")),
+            },
+            "--arch" => match it.next() {
+                Some(v) => arch = Some(v.clone()),
+                None => return Err(fail("--arch requires a value")),
+            },
+            _ => rest.push(a.clone()),
         }
     }
-    let cache = load_dir(&lists_dir)
-        .map_err(|e| fail(format!("cannot load {}: {e}", lists_dir.display())))?;
+    let cache = if let Some(path) = pkgcache {
+        let mut cfg = Config::new();
+        cfg.set(
+            "APT::Architecture",
+            &arch.or_else(detect_arch).unwrap_or_default(),
+        );
+        match sigmaos_apt_cache::cache::decode(&path, &cfg) {
+            Ok(c) => sigmaos_apt_cache::from_pkgcache(&c),
+            Err(e) => return Err(fail(format!("cannot decode {path}: {e:?}"))),
+        }
+    } else {
+        match load_dir(&lists_dir) {
+            Ok(c) => c,
+            Err(e) => return Err(fail(format!("cannot load {}: {e}", lists_dir.display()))),
+        }
+    };
     Ok((cache, rest))
 }
 

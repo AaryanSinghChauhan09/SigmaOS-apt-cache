@@ -8,8 +8,8 @@
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-apt-cache` · Version `0.1.0` · Kind `package_manager` · Category `Package Management`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
-- **Test Evidence:** 32 AAA tests (pkgcache decode failure paths, XXH3 hash round-trip, config parser); verified live against real pkgcache.bin (apt 3.2.2), integrity OK
-- **Next Milestone:** pkgCache iterator layer (grp/pkg/ver/desc lookups) wired to search/show
+- **Test Evidence:** 34 AAA tests (pkgcache decode failure paths, XXH3 hash round-trip, stanza_at offsets, config parser); verified live against real pkgcache.bin (apt 3.2.2): decode + integrity OK; --pkgcache query mode returns 100584 deduped records
+- **Next Milestone:** Dependency/reverse-dependency queries over pkgCache dep chains; config-file-driven defaults
 - **Primary Language & Build:** `Rust` (`Cargo.toml`)
 - **Codebase Footprint:** 8 source file(s), 1 dedicated test file(s), Unit/Inline Tests: Yes (25 lib + 7 integration)
 - **Rust Safety Guard:** Yes (`#![forbid(unsafe_code)]` present)
