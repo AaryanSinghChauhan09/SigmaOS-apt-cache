@@ -23,6 +23,8 @@ sigmaos-apt-cache policy <pkg>             # installed/candidate + version table
 sigmaos-apt-cache showpkg <pkg> [<pkg>...] # DumpPackage port: versions, desc langs,
                                            # reverse deps, deps, provides
 sigmaos-apt-cache showsrc <pkg>            # source records from Sources indexes
+sigmaos-apt-cache unmet [pkg...]           # unmet dependency report (all versions,
+                                           # or candidate versions of named pkgs)
 # policy honors apt_preferences pins (/etc/apt/preferences*);
 # override with --preferences FILE or disable with --no-preferences
 # origins resolve via sources.list parsing; --sources DIR overrides /etc/apt

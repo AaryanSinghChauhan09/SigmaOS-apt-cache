@@ -204,6 +204,17 @@ pub const CUR_TRIGGERSAWAITED: u8 = 6;
 pub const CUR_TRIGGERSPENDING: u8 = 7;
 pub const CUR_INSTALLED: u8 = 8;
 
+/// One alternative inside an or-grouped dependency (`DepAlt`).
+#[derive(Debug, Clone)]
+pub struct DepAlt {
+    /// Target package index (`DepData.Package`).
+    pub target_pkg: u32,
+    /// Raw CompareOp byte (relation in low nibble, Or/flags high).
+    pub compare_op: u8,
+    /// Version constraint, if any (`DepData.Version`).
+    pub target_version: Option<String>,
+}
+
 // Dependency type names (pkgCache::DepType_NoL10n).
 pub const DEP_TYPE_NAMES: [&str; 10] = [
     "",
@@ -832,6 +843,77 @@ impl Cache {
             out.push((t, pname, pver, clause));
         }
         out
+    }
+
+    /// Or-grouped DependsList entries — a `DepIterator::GlobOr` port.
+    /// Returns `(end_dep_type, alts)` per group; the Or flag on a
+    /// member's head DependencyData means it is or'd with the next.
+    pub fn ver_dep_or_groups(&self, ver: u32) -> Vec<(u8, Vec<DepAlt>)> {
+        let pairs = self.ver_deps(ver);
+        let mut groups = Vec::new();
+        let mut i = 0;
+        while i < pairs.len() {
+            let mut alts = Vec::new();
+            let mut j = i;
+            loop {
+                let dd = pairs[j].1;
+                alts.push(DepAlt {
+                    target_pkg: self.dd_package(dd),
+                    compare_op: self.dd_compare_op(dd),
+                    target_version: self.dd_version(dd).map(str::to_string),
+                });
+                if self.dd_compare_op(dd) & 0x10 == 0 || j + 1 >= pairs.len() {
+                    break;
+                }
+                j += 1;
+            }
+            groups.push((self.dd_type(pairs[j].1), alts));
+            i = j + 1;
+        }
+        groups
+    }
+
+    /// `debVersioningSystem::CheckDep` — does `pkg_ver` satisfy the
+    /// `(op, dep_ver)` constraint? An absent/empty `dep_ver` is always
+    /// satisfied; an absent `pkg_ver` never is.
+    fn check_dep(&self, pkg_ver: &str, op: u8, dep_ver: Option<&str>) -> bool {
+        let dv = dep_ver.unwrap_or("");
+        if dv.is_empty() {
+            return true;
+        }
+        if pkg_ver.is_empty() {
+            return false;
+        }
+        let ord = crate::debian_version_cmp(pkg_ver, dv).unwrap_or(std::cmp::Ordering::Equal);
+        use std::cmp::Ordering::*;
+        match op & 0x0F {
+            0x1 => ord != Greater, // LessEq
+            0x2 => ord != Less,    // GreaterEq
+            0x3 => ord == Less,
+            0x4 => ord == Greater,
+            0x5 => ord == Equal,
+            0x6 => ord != Equal,
+            _ => false,
+        }
+    }
+
+    /// `DepIterator::AllTargets` non-empty check: true when the target
+    /// package has a version — or a provider of its name with a
+    /// satisfying provide-version — matching `(op, dep_ver)`.
+    pub fn dep_has_target(&self, target_pkg: u32, op: u8, dep_ver: Option<&str>) -> bool {
+        for ver in self.pkg_versions(target_pkg) {
+            if let Some(vs) = self.ver_str(ver) {
+                if self.check_dep(vs, op, dep_ver) {
+                    return true;
+                }
+            }
+        }
+        for prv in self.pkg_provides(target_pkg) {
+            if self.check_dep(self.prv_provide_version(prv).unwrap_or(""), op, dep_ver) {
+                return true;
+            }
+        }
+        false
     }
 
     /// ProvidesList of a version (PrvVer type — NextPkgProv chain).

@@ -30,7 +30,7 @@ const USAGE: &str = "usage: apt-cache [--lists DIR] <command>\n\
          \x20 global: --lists DIR, --pkgcache FILE (query binary cache instead of lists),\n\
          \x20         --arch ARCH (native arch for pkgcache decode)\n\
          \x20 pkgcache-native: depends <pkg>, rdepends <pkg>, madison <pkg>, policy <pkg>,\n\
-         \x20                   showpkg <pkg> [<pkg>...]\n\
+         \x20                   showpkg <pkg> [<pkg>...], unmet [pkg...]\n\
          \x20                   policy options: --preferences FILE (repeatable),\n\
          \x20                   --no-preferences (ignore /etc/apt/preferences*)";
 
@@ -414,26 +414,12 @@ fn cmd_policy(args: &[String]) -> ExitCode {
         return fail(format!("package not found: {name}"));
     }
     let versions = cache.pkg_versions(pkg);
-    // Per-version priority + candidate: highest priority wins, ties go
-    // to the newest version (apt's GetCandidateVer ordering).
-    let scored: Vec<(u32, i32)> = versions
-        .iter()
-        .filter(|v| cache.ver_str(**v).is_some())
-        .map(|v| (*v, prefs.version_priority(&cache, *v)))
-        .collect();
-    let candidate = scored
-        .iter()
-        .filter(|(_, p)| *p > 0)
-        .max_by(|(va, pa), (vb, pb)| {
-            pa.cmp(pb).then_with(|| {
-                sigmaos_apt_cache::debian_version_cmp(
-                    cache.ver_str(*va).unwrap_or(""),
-                    cache.ver_str(*vb).unwrap_or(""),
-                )
-                .unwrap_or(std::cmp::Ordering::Equal)
-            })
-        })
-        .map(|(v, _)| *v);
+    let candidate = candidate_version(&cache, &prefs, pkg);
+    let candidate = if candidate != 0 {
+        Some(candidate)
+    } else {
+        None
+    };
     let installed_ver = cache.pkg_cur_ver(pkg);
     let installed = if installed_ver != 0 {
         cache.ver_str(installed_ver).unwrap_or("?").to_string()
@@ -470,6 +456,143 @@ fn cmd_policy(args: &[String]) -> ExitCode {
                     version_origin(&cache, pf, &origins)
                 );
             }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// pkgCache::CompType — relation symbol for a raw CompareOp byte.
+fn comp_type(op: u8) -> &'static str {
+    const OPS: [&str; 7] = ["", "<=", ">=", "<", ">", "=", "!="];
+    OPS.get((op & 0x0F) as usize).copied().unwrap_or("")
+}
+
+/// apt DepType strings (pkgCache::DepType) — note `PreDepends` has
+/// no hyphen, unlike the `depends` display names.
+fn dep_type_name(t: u8) -> &'static str {
+    const TYPES: [&str; 10] = [
+        "",
+        "Depends",
+        "PreDepends",
+        "Suggests",
+        "Recommends",
+        "Conflicts",
+        "Replaces",
+        "Obsoletes",
+        "Breaks",
+        "Enhances",
+    ];
+    TYPES.get(t as usize).copied().unwrap_or("")
+}
+
+/// Candidate version of a package under the given preferences —
+/// highest pin priority, ties broken by newest version (the same
+/// ordering `policy` uses for its `***` marker).
+fn candidate_version(
+    cache: &sigmaos_apt_cache::cache::Cache,
+    prefs: &sigmaos_apt_cache::preferences::Preferences,
+    pkg: u32,
+) -> u32 {
+    cache
+        .pkg_versions(pkg)
+        .iter()
+        .filter(|v| cache.ver_str(**v).is_some())
+        .map(|v| (*v, prefs.version_priority(cache, *v)))
+        .filter(|(_, p)| *p > 0)
+        .max_by(|(va, pa), (vb, pb)| {
+            pa.cmp(pb).then_with(|| {
+                sigmaos_apt_cache::debian_version_cmp(
+                    cache.ver_str(*va).unwrap_or(""),
+                    cache.ver_str(*vb).unwrap_or(""),
+                )
+                .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        })
+        .map(|(v, _)| v)
+        .unwrap_or(0)
+}
+
+/// `apt-cache unmet [pkg...]` — ShowUnMet port: reports or-groups
+/// with no satisfying target. No args scans every version of every
+/// package; with args only each package's candidate version.
+fn cmd_unmet(args: &[String]) -> ExitCode {
+    let o = match parse_pkgcache_opts(args) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let (path, arch, pos) = (o.pkgcache, o.arch, o.pos);
+    let prefs = match load_preferences(&o.prefs) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let cache = match decode_pkgcache(&path, arch) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let important = config::system_config().find_b("APT::Cache::Important", false);
+    // (pkg, version) pairs to inspect.
+    let mut vers: Vec<(u32, u32)> = Vec::new();
+    if pos.is_empty() {
+        for pkg in cache.all_pkgs() {
+            for ver in cache.pkg_versions(pkg) {
+                vers.push((pkg, ver));
+            }
+        }
+    } else {
+        for name in &pos {
+            let pkg = resolve_pkg(&cache, name);
+            if pkg == 0 {
+                continue;
+            }
+            let cand = candidate_version(&cache, &prefs, pkg);
+            if cand != 0 {
+                vers.push((pkg, cand));
+            }
+        }
+    }
+    for (pkg, ver) in vers {
+        let vstr = cache.ver_str(ver).unwrap_or("");
+        if vstr.is_empty() {
+            continue;
+        }
+        let mut header = false;
+        for (end_type, alts) in cache.ver_dep_or_groups(ver) {
+            // Important-only mode keeps Depends/PreDepends.
+            if important && end_type != 1 && end_type != 2 {
+                continue;
+            }
+            // Skip negative deps (Conflicts/Obsoletes/Breaks) and Replaces.
+            if matches!(end_type, 5 | 7 | 8) || end_type == 6 {
+                continue;
+            }
+            let ok = alts.iter().any(|a| {
+                cache.dep_has_target(a.target_pkg, a.compare_op, a.target_version.as_deref())
+            });
+            if ok {
+                continue;
+            }
+            if !header {
+                println!(
+                    "Package {} version {} has an unmet dep:",
+                    pkg_fullname(&cache, pkg),
+                    vstr
+                );
+                header = true;
+            }
+            let rendered = alts
+                .iter()
+                .map(|a| match &a.target_version {
+                    Some(tv) => format!(
+                        "{} ({} {})",
+                        pkg_fullname(&cache, a.target_pkg),
+                        comp_type(a.compare_op),
+                        tv
+                    ),
+                    None => pkg_fullname(&cache, a.target_pkg),
+                })
+                .collect::<Vec<_>>()
+                .join(" | ");
+            println!(" {}: {}", dep_type_name(end_type), rendered);
         }
     }
     ExitCode::SUCCESS
@@ -771,7 +894,7 @@ fn main() -> ExitCode {
     if let Some(cpos) = args.iter().position(|a| {
         matches!(
             a.as_str(),
-            "depends" | "rdepends" | "madison" | "policy" | "showpkg"
+            "depends" | "rdepends" | "madison" | "policy" | "showpkg" | "unmet"
         )
     }) {
         let cmd = args[cpos].clone();
@@ -782,6 +905,7 @@ fn main() -> ExitCode {
             "madison" => cmd_madison(&rest),
             "policy" => cmd_policy(&rest),
             "showpkg" => cmd_showpkg(&rest),
+            "unmet" => cmd_unmet(&rest),
             _ => cmd_dep_query(&rest, false),
         };
     }
