@@ -409,7 +409,10 @@ impl Cache {
         self.u32(idx as usize * VER_SZ + off::VER_ID)
     }
     #[inline]
-    fn ver_priority(&self, idx: u32) -> u8 {
+    /// Parsed `Priority` field of a version (pkgCache::VerPriority:
+    /// 1=required … 5=extra, 0=absent). This is the stanza priority,
+    /// not the apt pin number.
+    pub fn ver_priority(&self, idx: u32) -> u8 {
         self.b(idx as usize * VER_SZ + off::VER_PRIORITY)
     }
     #[inline]

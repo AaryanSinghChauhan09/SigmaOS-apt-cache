@@ -223,6 +223,132 @@ fn decode_pkgcache(
         .map_err(|e| fail(format!("cannot decode {path}: {e:?}")))
 }
 
+/// Origin string for a version's index file, madison-style:
+/// "<site> <codename>/<component> <arch> Packages" when release info
+/// is available, else the raw index path.
+fn version_origin(cache: &sigmaos_apt_cache::cache::Cache, pf: u32) -> String {
+    let rls = cache.pf_release(pf);
+    if rls != 0 {
+        let site = cache.rls_site(rls).unwrap_or("");
+        let codename = cache.rls_codename(rls).unwrap_or("");
+        let comp = cache.pf_component(pf).unwrap_or("");
+        let arch = cache.pf_arch(pf).unwrap_or("");
+        if !site.is_empty() {
+            return format!("{site} {codename}/{comp} {arch} Packages");
+        }
+    }
+    cache.pf_file_name(pf).unwrap_or("").to_string()
+}
+
+/// `apt-cache madison <pkg>` — version table with index origins.
+fn cmd_madison(args: &[String]) -> ExitCode {
+    let (path, arch, pos) = match parse_pkgcache_opts(args) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let name = match pos.first() {
+        Some(n) => n.clone(),
+        None => return usage_code(),
+    };
+    let cache = match decode_pkgcache(&path, arch) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let grp = cache.find_grp(&name);
+    if grp == 0 {
+        return fail(format!("package not found: {name}"));
+    }
+    let mut pkg = cache.grp_first_pkg(grp);
+    let mut any = false;
+    while pkg != 0 {
+        if cache.pkg_group(pkg) != grp {
+            break;
+        }
+        any = true;
+        for ver in cache.pkg_versions(pkg) {
+            let vstr = cache.ver_str(ver).unwrap_or("");
+            for (pf, _off) in cache.ver_files(ver) {
+                println!("{name} | {vstr} | {}", version_origin(&cache, pf));
+            }
+        }
+        pkg = cache.grp_next_pkg(grp, pkg);
+    }
+    if !any {
+        return fail(format!("package not found: {name}"));
+    }
+    ExitCode::SUCCESS
+}
+
+/// `apt-cache policy <pkg>` — installed/candidate + version table.
+/// Pin numbers assume the default 500 (no apt_preferences pins);
+/// dpkg-status-sourced versions show pin 100 like apt.
+fn cmd_policy(args: &[String]) -> ExitCode {
+    let (path, arch, pos) = match parse_pkgcache_opts(args) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let name = match pos.first() {
+        Some(n) => n.clone(),
+        None => return usage_code(),
+    };
+    let cache = match decode_pkgcache(&path, arch) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let grp = cache.find_grp(&name);
+    if grp == 0 {
+        return fail(format!("package not found: {name}"));
+    }
+    // Policy applies to the preferred (native-arch) package.
+    let pkg = cache.grp_find_preferred_pkg(grp, true, &[], &[]);
+    if pkg == 0 {
+        return fail(format!("package not found: {name}"));
+    }
+    let versions = cache.pkg_versions(pkg);
+    // Candidate: newest version under the default flat pin.
+    let candidate = versions
+        .iter()
+        .filter(|v| cache.ver_str(**v).is_some())
+        .max_by(|a, b| {
+            sigmaos_apt_cache::debian_version_cmp(
+                cache.ver_str(**a).unwrap_or(""),
+                cache.ver_str(**b).unwrap_or(""),
+            )
+            .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .copied();
+    let installed_ver = cache.pkg_cur_ver(pkg);
+    let installed = if installed_ver != 0 {
+        cache.ver_str(installed_ver).unwrap_or("?").to_string()
+    } else {
+        "None".to_string()
+    };
+    println!("{name}:");
+    println!("  Installed: {installed}");
+    match candidate {
+        Some(v) => println!("  Candidate: {}", cache.ver_str(v).unwrap_or("")),
+        None => println!("  Candidate: (none)"),
+    }
+    println!("  Version table:");
+    for ver in versions {
+        let vstr = cache.ver_str(ver).unwrap_or("");
+        if vstr.is_empty() {
+            continue;
+        }
+        let marker = if Some(ver) == candidate { "***" } else { "   " };
+        println!("{marker} {vstr} 500");
+        for (pf, _off) in cache.ver_files(ver) {
+            let fname = cache.pf_file_name(pf).unwrap_or("");
+            if fname == "/var/lib/dpkg/status" {
+                println!("        100 {fname}");
+            } else {
+                println!("        500 {}", version_origin(&cache, pf));
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// `apt-cache depends|rdepends <pkg>` over the pkgCache dep chains.
 fn cmd_dep_query(args: &[String], reverse: bool) -> ExitCode {
     let (path, arch, pos) = match parse_pkgcache_opts(args) {
@@ -301,12 +427,17 @@ fn main() -> ExitCode {
     }
     if let Some(cpos) = args
         .iter()
-        .position(|a| a.as_str() == "depends" || a.as_str() == "rdepends")
+        .position(|a| matches!(a.as_str(), "depends" | "rdepends" | "madison" | "policy"))
     {
-        let reverse = args[cpos] == "rdepends";
+        let cmd = args[cpos].clone();
         let mut rest = args.clone();
         rest.remove(cpos);
-        return cmd_dep_query(&rest, reverse);
+        return match cmd.as_str() {
+            "rdepends" => cmd_dep_query(&rest, true),
+            "madison" => cmd_madison(&rest),
+            "policy" => cmd_policy(&rest),
+            _ => cmd_dep_query(&rest, false),
+        };
     }
     let (cache, rest) = match load_cache(&args) {
         Ok(v) => v,
