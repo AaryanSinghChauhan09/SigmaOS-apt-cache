@@ -14,4 +14,4 @@ depends_on = []
 [maturity]
 status = "Implemented"
 test_evidence = "cargo test (36 AAA tests incl. pkgcache decode failure paths + XXH3 hash round-trip, stanza_at offsets, config parser + system_config pkgInitConfig port); verified live against real /var/cache/apt/pkgcache.bin (apt 3.2.2): decode + integrity OK, --pkgcache search/show/stats returns 100584 deduped records with hydrated Filename/Size/SHA256/Depends"
-next_milestone = "showsrc over SourceVersion records; apt-get-style depends graph traversal"
+next_milestone = "apt-get-style depends graph traversal; unmet-dependency reporting"

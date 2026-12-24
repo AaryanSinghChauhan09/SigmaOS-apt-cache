@@ -474,6 +474,58 @@ fn cmd_policy(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `apt-cache showsrc <pkg> [<pkg>...]` — source records from `Sources`
+/// indexes in the lists dir. Matches `Package:` names and `Binary:`
+/// entries like apt's pkgSrcRecords::Find; `src:` prefix restricts to
+/// exact source-package names.
+fn cmd_showsrc(args: &[String]) -> ExitCode {
+    let mut lists_dir = std::env::var("SIGMAOS_APT_LISTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(DEFAULT_LISTS));
+    let mut pos = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--lists" => match it.next() {
+                Some(d) => lists_dir = PathBuf::from(d),
+                None => return fail("--lists requires a directory"),
+            },
+            s if !s.starts_with('-') => pos.push(s.to_string()),
+            _ => {
+                eprintln!("apt-cache: unknown option: {a}");
+                return usage_code();
+            }
+        }
+    }
+    if pos.is_empty() {
+        return usage_code();
+    }
+    let records = match sigmaos_apt_cache::srcrecords::load_dir(&lists_dir) {
+        Ok(r) => r,
+        Err(e) => return fail(format!("cannot load {}: {e}", lists_dir.display())),
+    };
+    for arg in &pos {
+        let (src_only, name) = match arg.strip_prefix("src:") {
+            Some(n) => (true, n),
+            None => (false, arg.as_str()),
+        };
+        let hits = sigmaos_apt_cache::srcrecords::find(&records, name, src_only);
+        if hits.is_empty() {
+            // apt reports this as a W: warning, not a hard error.
+            eprintln!("W: Unable to locate package {arg}");
+            continue;
+        }
+        for rec in hits {
+            println!(
+                "{}
+",
+                rec.stanza
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// `apt-cache depends|rdepends <pkg>` over the pkgCache dep chains.
 fn cmd_dep_query(args: &[String], reverse: bool) -> ExitCode {
     let o = match parse_pkgcache_opts(args) {
@@ -536,6 +588,14 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         help();
+    }
+    if args.iter().any(|a| a == "showsrc") {
+        let rest: Vec<String> = args
+            .iter()
+            .filter(|a| a.as_str() != "showsrc")
+            .cloned()
+            .collect();
+        return cmd_showsrc(&rest);
     }
     // pkgcache-native commands decode pkgcache.bin directly — no lists dir.
     if let Some(pos) = args.iter().position(|a| a == "pkgcache") {
