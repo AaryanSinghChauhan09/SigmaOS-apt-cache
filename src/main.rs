@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use sigmaos_apt_cache::config::Config;
+use sigmaos_apt_cache::config;
 use sigmaos_apt_cache::{load_dir, PackageCache};
 
 const DEFAULT_LISTS: &str = "/var/lib/apt/lists";
@@ -67,11 +67,10 @@ fn load_cache(args: &[String]) -> Result<(PackageCache, Vec<String>), ExitCode> 
         }
     }
     let cache = if let Some(path) = pkgcache {
-        let mut cfg = Config::new();
-        cfg.set(
-            "APT::Architecture",
-            &arch.or_else(detect_arch).unwrap_or_default(),
-        );
+        let mut cfg = config::system_config();
+        if let Some(a) = arch {
+            cfg.set("APT::Architecture", &a);
+        }
         match sigmaos_apt_cache::cache::decode(&path, &cfg) {
             Ok(c) => sigmaos_apt_cache::from_pkgcache(&c),
             Err(e) => return Err(fail(format!("cannot decode {path}: {e:?}"))),
@@ -107,28 +106,6 @@ fn print_record(rec: &sigmaos_apt_cache::PackageRecord) {
     println!();
 }
 
-/// Detect the native dpkg architecture (`dpkg --print-architecture`,
-/// uname fallback) for the pkgcache decode-time arch check.
-fn detect_arch() -> Option<String> {
-    if let Ok(out) = std::process::Command::new("dpkg")
-        .args(["--print-architecture"])
-        .output()
-    {
-        if out.status.success() {
-            let a = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !a.is_empty() {
-                return Some(a);
-            }
-        }
-    }
-    match std::env::consts::ARCH {
-        "x86_64" => Some("amd64".into()),
-        "aarch64" => Some("arm64".into()),
-        "arm" => Some("armhf".into()),
-        other => Some(other.to_string()),
-    }
-}
-
 /// `apt-cache pkgcache` — decode pkgcache.bin header + integrity hash.
 fn cmd_pkgcache(args: &[String]) -> ExitCode {
     let mut path = PathBuf::from(DEFAULT_PKCACHE);
@@ -160,11 +137,10 @@ fn cmd_pkgcache(args: &[String]) -> ExitCode {
             }
         }
     }
-    let mut cfg = Config::new();
-    cfg.set(
-        "APT::Architecture",
-        &arch.or_else(detect_arch).unwrap_or_default(),
-    );
+    let mut cfg = config::system_config();
+    if let Some(a) = arch {
+        cfg.set("APT::Architecture", &a);
+    }
     let cache = match sigmaos_apt_cache::cache::decode(&path.to_string_lossy(), &cfg) {
         Ok(c) => c,
         Err(e) => return fail(format!("{}: {e:?}", path.display())),
@@ -239,11 +215,10 @@ fn decode_pkgcache(
     path: &str,
     arch: Option<String>,
 ) -> Result<sigmaos_apt_cache::cache::Cache, ExitCode> {
-    let mut cfg = Config::new();
-    cfg.set(
-        "APT::Architecture",
-        &arch.or_else(detect_arch).unwrap_or_default(),
-    );
+    let mut cfg = config::system_config();
+    if let Some(a) = arch {
+        cfg.set("APT::Architecture", &a);
+    }
     sigmaos_apt_cache::cache::decode(path, &cfg)
         .map_err(|e| fail(format!("cannot decode {path}: {e:?}")))
 }

@@ -565,3 +565,28 @@ pub fn get_architecture_variants(cfg: &Config, archs: &[String]) -> Vec<ArchVari
     });
     variants
 }
+
+/// dpkg native architecture (`dpkg --print-architecture`) with a
+/// compile-time uname fallback — the driver-side `@ARCH@` placeholder.
+pub fn native_arch() -> Option<String> {
+    if let Ok(out) = std::process::Command::new("dpkg")
+        .args(["--print-architecture"])
+        .output()
+    {
+        if out.status.success() {
+            let a = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !a.is_empty() {
+                return Some(a);
+            }
+        }
+    }
+    Some(
+        match std::env::consts::ARCH {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            "arm" => "armhf",
+            other => other,
+        }
+        .to_string(),
+    )
+}

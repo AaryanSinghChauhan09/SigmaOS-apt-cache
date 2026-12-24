@@ -13,5 +13,5 @@ depends_on = []
 
 [maturity]
 status = "Implemented"
-test_evidence = "cargo test (34 AAA tests incl. pkgcache decode failure paths + XXH3 hash round-trip, stanza_at offsets, config parser); verified live against real /var/cache/apt/pkgcache.bin (apt 3.2.2): decode + integrity OK, --pkgcache search/show/stats returns 100584 deduped records with hydrated Filename/Size/SHA256/Depends"
-next_milestone = "Config-file-driven defaults (apt.conf.d -> decode Config); madison/policy queries"
+test_evidence = "cargo test (36 AAA tests incl. pkgcache decode failure paths + XXH3 hash round-trip, stanza_at offsets, config parser + system_config pkgInitConfig port); verified live against real /var/cache/apt/pkgcache.bin (apt 3.2.2): decode + integrity OK, --pkgcache search/show/stats returns 100584 deduped records with hydrated Filename/Size/SHA256/Depends"
+next_milestone = "madison/policy version-priority queries; showsrc over SourceVersion records"

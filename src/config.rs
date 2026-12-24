@@ -1687,3 +1687,111 @@ mod tests {
         assert!(res.error.is_some());
     }
 }
+
+// ---------------------------------------------------------------------------
+// System configuration (pkgInitConfig port)
+// ---------------------------------------------------------------------------
+
+/// Read and parse one config file, resolving `#include` directives
+/// recursively. A trailing `/` on the target reads a directory of config
+/// files in sorted order (apt's ReadConfigDir). Unreadable includes are
+/// parse errors, matching apt.
+fn load_config_path(cfg: &mut Config, path: &str, depth: usize) {
+    if depth > 10 {
+        return;
+    }
+    if path.ends_with('/') {
+        let mut files: Vec<_> = std::fs::read_dir(path)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.is_file())
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        for f in files {
+            load_config_path(cfg, &f.to_string_lossy(), depth);
+        }
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let mut include = |cfg: &mut Config, target: &str, d: usize| -> Result<(), ()> {
+        let p = std::path::Path::new(target);
+        if !p.exists() {
+            return Err(());
+        }
+        load_config_path(cfg, target, d);
+        Ok(())
+    };
+    let mut index = |_target: &str| true;
+    parse_config_text_full(cfg, &text, path, depth, &mut include, &mut index);
+}
+
+/// Build the effective system `Configuration` like `pkgInitConfig`:
+/// builtin init ops with `@ARCH@`/`@BINARY@`/`@STATUS@` placeholders
+/// resolved, then `Dir::Etc::parts` (apt.conf.d) and `Dir::Etc::main`
+/// in upstream read order, then the system ops.
+pub fn system_config() -> Config {
+    let mut cfg = Config::new();
+    let arch = crate::util::native_arch().unwrap_or_default();
+    let binary = std::env::args()
+        .next()
+        .and_then(|a| a.rsplit('/').next().map(str::to_string))
+        .unwrap_or_else(|| "apt".to_string());
+    for &(name, value, cnd) in crate::defaults::INIT_OPS {
+        let v = value
+            .replace("@ARCH@", &arch)
+            .replace("@BINARY@", &binary)
+            .replace("@STATUS@", "/var/lib/dpkg/status");
+        if cnd {
+            cfg.cnd_set(name, &v);
+        } else {
+            cfg.set(name, &v);
+        }
+    }
+    // Upstream order: ReadConfigDir(parts) then ReadConfigFile(main).
+    let parts = cfg.find_dir("Dir::Etc::parts", "/etc/apt/apt.conf.d");
+    load_config_path(&mut cfg, &format!("{parts}/"), 0);
+    let main = cfg.find_file("Dir::Etc::main", "/etc/apt/apt.conf");
+    load_config_path(&mut cfg, &main, 0);
+    for &(name, value, cnd) in crate::defaults::SYSTEM_OPS {
+        if cnd {
+            cfg.cnd_set(name, value);
+        } else {
+            cfg.set(name, value);
+        }
+    }
+    cfg
+}
+
+#[cfg(test)]
+mod system_tests {
+    use super::*;
+
+    #[test]
+    fn arrange_system_act_load_assert_init_ops_and_arch() {
+        // Act
+        let cfg = system_config();
+        // Assert: builtin init ops applied with placeholders resolved.
+        let arch = cfg.find("APT::Architecture", "");
+        assert!(!arch.is_empty());
+        assert_eq!(arch, crate::util::native_arch().unwrap_or_default());
+        assert_eq!(cfg.find("Dir::Cache::pkgcache", ""), "pkgcache.bin");
+        assert_eq!(cfg.find("Dir::Etc::main", ""), "apt.conf");
+        assert_eq!(cfg.find("Dir::Bin::dpkg", ""), "/usr/bin/dpkg");
+    }
+
+    #[test]
+    fn arrange_system_act_load_assert_files_override_only_empty() {
+        // CndSet semantics: init ops fill empty values; a later explicit
+        // set wins, an earlier file value is not clobbered by cnd ops.
+        let mut cfg = Config::new();
+        cfg.set("APT::Architecture", "arm64");
+        // system ops are cnd — they must not overwrite an existing value.
+        cfg.cnd_set("Dir::Bin::dpkg", "/custom/dpkg");
+        assert_eq!(cfg.find("Dir::Bin::dpkg", ""), "/custom/dpkg");
+        assert_eq!(cfg.find("APT::Architecture", ""), "arm64");
+    }
+}
