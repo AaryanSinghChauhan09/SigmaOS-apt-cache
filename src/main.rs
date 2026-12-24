@@ -29,7 +29,9 @@ const USAGE: &str = "usage: apt-cache [--lists DIR] <command>\n\
          \x20                   options: --arch ARCH, --apt-version VER (verify XXH3 hash)\n\
          \x20 global: --lists DIR, --pkgcache FILE (query binary cache instead of lists),\n\
          \x20         --arch ARCH (native arch for pkgcache decode)\n\
-         \x20 pkgcache-native: depends <pkg>, rdepends <pkg> (uses pkgcache.bin)";
+         \x20 pkgcache-native: depends <pkg>, rdepends <pkg>, madison <pkg>, policy <pkg>\n\
+         \x20                   policy options: --preferences FILE (repeatable),\n\
+         \x20                   --no-preferences (ignore /etc/apt/preferences*)";
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -185,11 +187,15 @@ fn usage_code() -> ExitCode {
 }
 
 /// Shared option parsing for pkgcache-backed commands: `--pkgcache FILE`,
-/// `--arch ARCH`, plus positional args.
-fn parse_pkgcache_opts(args: &[String]) -> Result<(String, Option<String>, Vec<String>), ExitCode> {
+/// `--arch ARCH`, `--preferences FILE` (repeatable), `--no-preferences`,
+/// plus positional args.
+fn parse_pkgcache_opts(
+    args: &[String],
+) -> Result<(String, Option<String>, Vec<String>, PrefOpts), ExitCode> {
     let mut path = DEFAULT_PKCACHE.to_string();
     let mut arch = None;
     let mut pos = Vec::new();
+    let mut prefs = PrefOpts::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -201,6 +207,11 @@ fn parse_pkgcache_opts(args: &[String]) -> Result<(String, Option<String>, Vec<S
                 Some(v) => arch = Some(v.clone()),
                 None => return Err(fail("--arch requires a value")),
             },
+            "--preferences" => match it.next() {
+                Some(p) => prefs.files.push(PathBuf::from(p)),
+                None => return Err(fail("--preferences requires a file")),
+            },
+            "--no-preferences" => prefs.disabled = true,
             s if !s.starts_with('-') => pos.push(s.to_string()),
             _ => {
                 eprintln!("apt-cache: unknown option: {a}");
@@ -208,7 +219,39 @@ fn parse_pkgcache_opts(args: &[String]) -> Result<(String, Option<String>, Vec<S
             }
         }
     }
-    Ok((path, arch, pos))
+    Ok((path, arch, pos, prefs))
+}
+
+/// Where `policy` gets its apt_preferences pins.
+#[derive(Default)]
+struct PrefOpts {
+    /// Explicit `--preferences` files, in order.
+    files: Vec<PathBuf>,
+    /// `--no-preferences` — ignore all pin files.
+    disabled: bool,
+}
+
+/// Load preferences: explicit files in order, else the system
+/// `/etc/apt/preferences{,.d}` tree (Dir::Etc::preferences[parts]).
+fn load_preferences(
+    opts: &PrefOpts,
+) -> Result<sigmaos_apt_cache::preferences::Preferences, ExitCode> {
+    use sigmaos_apt_cache::preferences::Preferences;
+    if opts.disabled {
+        return Ok(Preferences::default());
+    }
+    if !opts.files.is_empty() {
+        let mut prefs = Preferences::default();
+        for f in &opts.files {
+            match Preferences::load_file(f) {
+                Ok(p) => prefs.merge(p),
+                Err(e) => return Err(fail(format!("{}: {e}", f.display()))),
+            }
+        }
+        return Ok(prefs);
+    }
+    let etc = PathBuf::from("/etc/apt");
+    Preferences::load_etc(&etc).map_err(|e| fail(format!("cannot load {etc:?}: {e}")))
 }
 
 fn decode_pkgcache(
@@ -242,7 +285,7 @@ fn version_origin(cache: &sigmaos_apt_cache::cache::Cache, pf: u32) -> String {
 
 /// `apt-cache madison <pkg>` — version table with index origins.
 fn cmd_madison(args: &[String]) -> ExitCode {
-    let (path, arch, pos) = match parse_pkgcache_opts(args) {
+    let (path, arch, pos, _prefs) = match parse_pkgcache_opts(args) {
         Ok(v) => v,
         Err(code) => return code,
     };
@@ -279,17 +322,20 @@ fn cmd_madison(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `apt-cache policy <pkg>` — installed/candidate + version table.
-/// Pin numbers assume the default 500 (no apt_preferences pins);
-/// dpkg-status-sourced versions show pin 100 like apt.
+/// `apt-cache policy <pkg>` — installed/candidate + version table with
+/// apt_preferences pin priorities (pkgPolicy::GetPriority port).
 fn cmd_policy(args: &[String]) -> ExitCode {
-    let (path, arch, pos) = match parse_pkgcache_opts(args) {
+    let (path, arch, pos, pref_opts) = match parse_pkgcache_opts(args) {
         Ok(v) => v,
         Err(code) => return code,
     };
     let name = match pos.first() {
         Some(n) => n.clone(),
         None => return usage_code(),
+    };
+    let prefs = match load_preferences(&pref_opts) {
+        Ok(p) => p,
+        Err(code) => return code,
     };
     let cache = match decode_pkgcache(&path, arch) {
         Ok(c) => c,
@@ -305,23 +351,31 @@ fn cmd_policy(args: &[String]) -> ExitCode {
         return fail(format!("package not found: {name}"));
     }
     let versions = cache.pkg_versions(pkg);
-    // Candidate: newest version under the default flat pin.
-    let candidate = versions
+    // Per-version priority + candidate: highest priority wins, ties go
+    // to the newest version (apt's GetCandidateVer ordering).
+    let scored: Vec<(u32, i32)> = versions
         .iter()
         .filter(|v| cache.ver_str(**v).is_some())
-        .max_by(|a, b| {
-            sigmaos_apt_cache::debian_version_cmp(
-                cache.ver_str(**a).unwrap_or(""),
-                cache.ver_str(**b).unwrap_or(""),
-            )
-            .unwrap_or(std::cmp::Ordering::Equal)
+        .map(|v| (*v, prefs.version_priority(&cache, *v)))
+        .collect();
+    let candidate = scored
+        .iter()
+        .filter(|(_, p)| *p > 0)
+        .max_by(|(va, pa), (vb, pb)| {
+            pa.cmp(pb).then_with(|| {
+                sigmaos_apt_cache::debian_version_cmp(
+                    cache.ver_str(*va).unwrap_or(""),
+                    cache.ver_str(*vb).unwrap_or(""),
+                )
+                .unwrap_or(std::cmp::Ordering::Equal)
+            })
         })
-        .copied();
+        .map(|(v, _)| *v);
     let installed_ver = cache.pkg_cur_ver(pkg);
     let installed = if installed_ver != 0 {
         cache.ver_str(installed_ver).unwrap_or("?").to_string()
     } else {
-        "None".to_string()
+        "(none)".to_string()
     };
     println!("{name}:");
     println!("  Installed: {installed}");
@@ -335,14 +389,23 @@ fn cmd_policy(args: &[String]) -> ExitCode {
         if vstr.is_empty() {
             continue;
         }
-        let marker = if Some(ver) == candidate { "***" } else { "   " };
-        println!("{marker} {vstr} 500");
+        let prio = prefs.version_priority(&cache, ver);
+        let marker = if Some(ver) == candidate {
+            " ***"
+        } else {
+            "    "
+        };
+        println!("{marker} {vstr} {prio}");
         for (pf, _off) in cache.ver_files(ver) {
             let fname = cache.pf_file_name(pf).unwrap_or("");
             if fname == "/var/lib/dpkg/status" {
-                println!("        100 {fname}");
+                println!("        {} {fname}", prefs.file_priority(&cache, pf));
             } else {
-                println!("        500 {}", version_origin(&cache, pf));
+                println!(
+                    "        {} {}",
+                    prefs.file_priority(&cache, pf),
+                    version_origin(&cache, pf)
+                );
             }
         }
     }
@@ -351,7 +414,7 @@ fn cmd_policy(args: &[String]) -> ExitCode {
 
 /// `apt-cache depends|rdepends <pkg>` over the pkgCache dep chains.
 fn cmd_dep_query(args: &[String], reverse: bool) -> ExitCode {
-    let (path, arch, pos) = match parse_pkgcache_opts(args) {
+    let (path, arch, pos, _prefs) = match parse_pkgcache_opts(args) {
         Ok(v) => v,
         Err(code) => return code,
     };

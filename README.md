@@ -20,6 +20,8 @@ sigmaos-apt-cache depends <pkg>            # dep clauses over pkgcache.bin (all 
 sigmaos-apt-cache rdepends <pkg>           # reverse dependencies over pkgcache.bin
 sigmaos-apt-cache madison <pkg>            # version table with index origins
 sigmaos-apt-cache policy <pkg>             # installed/candidate + version table
+# policy honors apt_preferences pins (/etc/apt/preferences*);
+# override with --preferences FILE or disable with --no-preferences
 ```
 
 `--lists DIR` points at an alternate package-lists directory (default: the system apt lists). `pkgcache` reads the binary package cache directly (default `/var/cache/apt/pkgcache.bin`) and verifies its integrity hash when `--apt-version` is given. `--pkgcache FILE` answers `search`/`show`/`stats` from the decoded binary cache, hydrating each version's record from the index stanza it was parsed from — the same merged view apt-cache uses, deduplicated across index files. Output follows the reference tool's record format.
