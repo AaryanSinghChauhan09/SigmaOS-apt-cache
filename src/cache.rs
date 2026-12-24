@@ -429,7 +429,7 @@ impl Cache {
         self.b(idx as usize * VER_SZ + off::VER_PRIORITY)
     }
     #[inline]
-    fn ver_multiarch(&self, idx: u32) -> u8 {
+    pub fn ver_multiarch(&self, idx: u32) -> u8 {
         self.b(idx as usize * VER_SZ + off::VER_MULTIARCH)
     }
     #[inline]
@@ -542,7 +542,8 @@ impl Cache {
         let mut grp = self.grp_hash(bucket);
         while grp != 0 {
             let gname = self.grp_name(grp).unwrap_or("");
-            match name.cmp(gname) {
+            // StringViewCompareFast: length first, then bytes.
+            match name.len().cmp(&gname.len()).then_with(|| name.cmp(gname)) {
                 std::cmp::Ordering::Equal => return grp,
                 std::cmp::Ordering::Less => break,
                 std::cmp::Ordering::Greater => {}
@@ -799,8 +800,11 @@ impl Cache {
             if let Some(c) = self.dep_clause(dd0) {
                 alts.push(c);
             }
+            // The Or bit on a member means "or'd with the NEXT" member
+            // (DepIterator::GlobOr), so the group grows while the last
+            // included member carries it.
             let mut j = i + 1;
-            while j < pairs.len() && (self.dd_compare_op(pairs[j].1) & 0x10) != 0 {
+            while j < pairs.len() && (self.dd_compare_op(pairs[j - 1].1) & 0x10) != 0 {
                 if let Some(c) = self.dep_clause(pairs[j].1) {
                     alts.push(c);
                 }
@@ -875,6 +879,15 @@ impl Cache {
         groups
     }
 
+    /// `pkgCache::CompTypeDeb` — deb-style compare operator string
+    /// (`<=`, `>=`, `<<`, `>>`, `=`, `!=`); flags are masked off.
+    pub fn comp_type_deb(op: u8) -> &'static str {
+        COMP_OPS_DEB
+            .get((op & 0x0F) as usize)
+            .copied()
+            .unwrap_or("")
+    }
+
     /// `Pkg->VersionList != 0` — the package has version records.
     pub fn pkg_has_versions(&self, pkg_idx: u32) -> bool {
         self.pkg_u32(pkg_idx, off::PKG_VER_LIST) != 0
@@ -913,6 +926,101 @@ impl Cache {
             0x6 => ord != Equal,
             _ => false,
         }
+    }
+
+    /// Package owning a Dependency record (ParentVer → ParentPkg).
+    pub fn dep_parent_pkg(&self, dep: u32) -> u32 {
+        let pv = self.dep_parent_ver(dep);
+        if pv == 0 {
+            0
+        } else {
+            self.ver_parent_pkg(pv)
+        }
+    }
+
+    /// `DepIterator::IsNegative` — Conflicts/Obsoletes/DpkgBreaks.
+    pub fn dep_is_negative(&self, dd: u32) -> bool {
+        matches!(self.dd_type(dd), 5 | 7 | 8)
+    }
+
+    /// `DepIterator::IsImplicit` — MultiArchImplicit deps, and
+    /// negative/Replaces deps that are not ArchSpecific and cross
+    /// architectures.
+    pub fn dep_is_implicit(&self, dep: u32, dd: u32) -> bool {
+        let op = self.dd_compare_op(dd);
+        if op & 0x20 != 0 {
+            return true;
+        }
+        let t = self.dd_type(dd);
+        if (self.dep_is_negative(dd) || t == 6) && op & 0x40 == 0 {
+            let pp = self.dep_parent_pkg(dep);
+            let tp = self.dd_package(dd);
+            return self.pkg_arch(pp) != self.pkg_arch(tp);
+        }
+        false
+    }
+
+    /// `DepIterator::IsIgnorable(PkgIterator)` — self/group conflicts
+    /// and M-A:same implicit deps are skipped by AllTargets.
+    fn dep_ignores_pkg(&self, dep: u32, dd: u32, pt: u32) -> bool {
+        if !self.dep_is_negative(dd) {
+            return false;
+        }
+        let pp = self.dep_parent_pkg(dep);
+        if self.pkg_group(pp) != self.pkg_group(pt) {
+            return false;
+        }
+        if pp == pt {
+            return true;
+        }
+        let pv = self.dep_parent_ver(dep);
+        if pv != 0 && self.ver_multiarch(pv) & 4 != 0 {
+            // Version::Same — ignore unless the dep is M-A implicit.
+            return self.dd_compare_op(dd) & 0x20 == 0;
+        }
+        false
+    }
+
+    /// `DepIterator::IsIgnorable(PrvIterator)`.
+    fn dep_ignores_prv(&self, dep: u32, dd: u32, prv: u32) -> bool {
+        if !self.dep_is_negative(dd) {
+            return false;
+        }
+        let owner = self.ver_parent_pkg(self.prv_version(prv));
+        let pkg = self.dep_parent_pkg(dep);
+        if self.pkg_group(owner) == self.pkg_group(pkg) {
+            return true;
+        }
+        self.dd_compare_op(dd) & 0x20 != 0 && self.pkg_group(owner) != self.pkg_group(pkg)
+    }
+
+    /// `DepIterator::AllTargets` — every package version (and
+    /// provide-version) that could satisfy this dependency record.
+    pub fn dep_all_targets(&self, dep: u32, dd: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let target = self.dd_package(dd);
+        let op = self.dd_compare_op(dd);
+        let tver = self.dd_version(dd);
+        for ver in self.pkg_versions(target) {
+            let pt = self.ver_parent_pkg(ver);
+            if self.dep_ignores_pkg(dep, dd, pt) {
+                continue;
+            }
+            if let Some(vs) = self.ver_str(ver) {
+                if self.check_dep(vs, op, tver) {
+                    out.push(ver);
+                }
+            }
+        }
+        for prv in self.pkg_provides(target) {
+            if self.dep_ignores_prv(dep, dd, prv) {
+                continue;
+            }
+            if self.check_dep(self.prv_provide_version(prv).unwrap_or(""), op, tver) {
+                out.push(self.prv_version(prv));
+            }
+        }
+        out
     }
 
     /// `DepIterator::AllTargets` non-empty check: true when the target

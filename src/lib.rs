@@ -14,6 +14,8 @@ pub mod cache;
 pub mod config;
 /// Builtin apt configuration operation tables (apt 3.2.2 init ops).
 pub mod defaults;
+/// POSIX ERE engine (regcomp/regexec subset) for pattern selectors.
+pub mod ere;
 /// APT package-list index loading (`Packages` files, incl. compressed).
 pub mod lists;
 /// apt-pkg helper ports: fnmatch, arch specs, language/variant lists.

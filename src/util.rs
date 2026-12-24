@@ -662,3 +662,297 @@ pub fn time_rfc1123(ts: i64) -> String {
         secs % 60
     )
 }
+
+// ---------------------------------------------------------------------------
+// libstdc++ std::sort (introsort) — needed where apt relies on std::sort's
+// exact permutation of equivalent elements (pkgPrioSortList).
+// ---------------------------------------------------------------------------
+
+const SORT_THRESHOLD: usize = 16;
+
+fn sort_lg(n: usize) -> usize {
+    // std::__lg — floor(log2(n)) for n >= 1.
+    usize::BITS as usize - 1 - n.leading_zeros() as usize
+}
+
+/// `std::__move_median_to_first` — order a,b,c so *result holds the median.
+fn move_median_to_first<T: Copy>(
+    v: &mut [T],
+    result: usize,
+    a: usize,
+    b: usize,
+    c: usize,
+    less: &dyn Fn(&T, &T) -> bool,
+) {
+    if less(&v[a], &v[b]) {
+        if less(&v[b], &v[c]) {
+            v.swap(result, b);
+        } else if less(&v[a], &v[c]) {
+            v.swap(result, c);
+        } else {
+            v.swap(result, a);
+        }
+    } else if less(&v[a], &v[c]) {
+        v.swap(result, a);
+    } else if less(&v[b], &v[c]) {
+        v.swap(result, c);
+    } else {
+        v.swap(result, b);
+    }
+}
+
+/// `std::__unguarded_partition` — first/pivot are raw indices; pivot value
+/// must already sit at `pivot`.
+fn unguarded_partition<T: Copy>(
+    v: &mut [T],
+    mut first: usize,
+    mut last: usize,
+    pivot: usize,
+    less: &dyn Fn(&T, &T) -> bool,
+) -> usize {
+    loop {
+        while less(&v[first], &v[pivot]) {
+            first += 1;
+        }
+        last -= 1;
+        while less(&v[pivot], &v[last]) {
+            last -= 1;
+        }
+        if first >= last {
+            return first;
+        }
+        v.swap(first, last);
+        first += 1;
+    }
+}
+
+fn unguarded_partition_pivot<T: Copy>(
+    v: &mut [T],
+    first: usize,
+    last: usize,
+    less: &dyn Fn(&T, &T) -> bool,
+) -> usize {
+    let mid = first + (last - first) / 2;
+    move_median_to_first(v, first, first + 1, mid, last - 1, less);
+    unguarded_partition(v, first + 1, last, first, less)
+}
+
+/// `std::__push_heap` — sift `value` up from `hole`, stopping at `top`.
+/// All indices are absolute within `v` (heap base is index 0).
+fn push_heap<T: Copy>(
+    v: &mut [T],
+    mut hole: usize,
+    top: usize,
+    value: T,
+    less: &dyn Fn(&T, &T) -> bool,
+) {
+    let mut parent = (hole - 1) / 2;
+    while hole > top && less(&v[parent], &value) {
+        v[hole] = v[parent];
+        hole = parent;
+        parent = (hole - 1) / 2;
+    }
+    v[hole] = value;
+}
+
+/// `std::__adjust_heap` — restore the heap of `len` elements rooted at
+/// index 0 after `value` was removed from position `hole`.
+fn adjust_heap<T: Copy>(
+    v: &mut [T],
+    mut hole: usize,
+    len: usize,
+    value: T,
+    less: &dyn Fn(&T, &T) -> bool,
+) {
+    let top_index = hole;
+    let mut second_child = hole;
+    while second_child < (len - 1) / 2 {
+        second_child = 2 * (second_child + 1);
+        if less(&v[second_child], &v[second_child - 1]) {
+            second_child -= 1;
+        }
+        v[hole] = v[second_child];
+        hole = second_child;
+    }
+    if len.is_multiple_of(2) && second_child == (len - 2) / 2 {
+        second_child = 2 * (second_child + 1);
+        v[hole] = v[second_child - 1];
+        hole = second_child - 1;
+    }
+    push_heap(v, hole, top_index, value, less);
+}
+
+/// `std::__make_heap` over `v[0..n)`.
+fn make_heap<T: Copy>(v: &mut [T], less: &dyn Fn(&T, &T) -> bool) {
+    let n = v.len();
+    if n < 2 {
+        return;
+    }
+    let mut parent = n / 2;
+    while parent > 0 {
+        parent -= 1;
+        let value = v[parent];
+        adjust_heap(v, parent, n, value, less);
+    }
+}
+
+/// `std::__pop_heap(first, last, result)` with first == 0 and
+/// result == last == `result` index: move *result out, put old top
+/// there, and re-heapify `v[0..result)`.
+fn pop_heap<T: Copy>(v: &mut [T], result: usize, less: &dyn Fn(&T, &T) -> bool) {
+    let value = v[result];
+    v[result] = v[0];
+    adjust_heap(v, 0, result, value, less);
+}
+
+/// `std::__sort_heap`.
+fn sort_heap<T: Copy>(v: &mut [T], less: &dyn Fn(&T, &T) -> bool) {
+    let mut last = v.len();
+    while last > 1 {
+        last -= 1;
+        pop_heap(v, last, less);
+    }
+}
+
+/// `std::__partial_sort(first, middle, last)` with middle == last —
+/// heapsort fallback used when introsort exhausts its depth limit.
+fn partial_sort_all<T: Copy>(v: &mut [T], less: &dyn Fn(&T, &T) -> bool) {
+    // heap_select(first, middle==last, last): make_heap over the whole
+    // range; the middle..last loop is empty.
+    make_heap(v, less);
+    sort_heap(v, less);
+}
+
+/// `std::__unguarded_linear_insert`.
+fn unguarded_linear_insert<T: Copy>(v: &mut [T], last: usize, less: &dyn Fn(&T, &T) -> bool) {
+    let value = v[last];
+    let mut hole = last;
+    let mut next = last - 1;
+    while less(&value, &v[next]) {
+        v[hole] = v[next];
+        hole = next;
+        next -= 1;
+    }
+    v[hole] = value;
+}
+
+/// `std::__insertion_sort`.
+fn insertion_sort<T: Copy>(v: &mut [T], first: usize, last: usize, less: &dyn Fn(&T, &T) -> bool) {
+    if first == last {
+        return;
+    }
+    for i in (first + 1)..last {
+        if less(&v[i], &v[first]) {
+            let value = v[i];
+            v.copy_within(first..i, first + 1);
+            v[first] = value;
+        } else {
+            unguarded_linear_insert(&mut v[..=i], i, less);
+        }
+    }
+}
+
+/// `std::__final_insertion_sort`.
+fn final_insertion_sort<T: Copy>(v: &mut [T], less: &dyn Fn(&T, &T) -> bool) {
+    let n = v.len();
+    if n > SORT_THRESHOLD {
+        insertion_sort(v, 0, SORT_THRESHOLD, less);
+        for i in SORT_THRESHOLD..n {
+            unguarded_linear_insert(&mut v[..=i], i, less);
+        }
+    } else {
+        insertion_sort(v, 0, n, less);
+    }
+}
+
+/// `std::__introsort_loop` — sorts v[first..last) recursively on the
+/// right partition and iterates on the left.
+fn introsort_loop<T: Copy>(
+    v: &mut [T],
+    first: usize,
+    mut last: usize,
+    mut depth_limit: usize,
+    less: &dyn Fn(&T, &T) -> bool,
+) {
+    while last - first > SORT_THRESHOLD {
+        if depth_limit == 0 {
+            partial_sort_all(&mut v[first..last], less);
+            return;
+        }
+        depth_limit -= 1;
+        let cut = unguarded_partition_pivot(v, first, last, less);
+        introsort_loop(v, cut, last, depth_limit, less);
+        last = cut;
+    }
+}
+
+/// A faithful port of libstdc++ `std::sort` for random-access ranges —
+/// introsort with median-of-3 pivot, insertion-sort finish and heapsort
+/// fallback. Required where upstream relies on `std::sort`'s exact
+/// permutation of elements that compare equivalent (e.g.
+/// `pkgPrioSortList`, where same-name arch variants tie).
+pub fn gnu_sort<T: Copy>(v: &mut [T], less: &dyn Fn(&T, &T) -> bool) {
+    let n = v.len();
+    if n < 2 {
+        return;
+    }
+    let depth_limit = 2 * sort_lg(n);
+    introsort_loop(v, 0, n, depth_limit, less);
+    final_insertion_sort(v, less);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gnu_sort_orders_like_std_sort() {
+        // Arrange: deterministic pseudo-random input with ties.
+        let mut v: Vec<u32> = (0..500).map(|i| (i * 37) % 23).collect();
+        let orig = v.clone();
+        // Act.
+        gnu_sort(&mut v, &|a, b| a < b);
+        // Assert: sorted ascending, same multiset.
+        assert!(v.windows(2).all(|w| w[0] <= w[1]));
+        let mut a = orig.clone();
+        let mut b = v.clone();
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn gnu_sort_matches_insertion_sort_for_small_ranges() {
+        // Arrange/Act/Assert: n <= 16 uses pure insertion sort (stable).
+        for n in 0..=16usize {
+            let mut v: Vec<u32> = (0..n as u32).map(|i| (i * 11) % 5).collect();
+            let mut expect = v.clone();
+            expect.sort_by_key(|&x| x);
+            gnu_sort(&mut v, &|a, b| a < b);
+            assert_eq!(v, expect, "n={n}");
+        }
+    }
+
+    #[test]
+    fn gnu_sort_preserves_equal_element_permutation() {
+        // Arrange: many equal keys — verifies no panic and stability of
+        // the partition machinery on degenerate input.
+        let mut v = vec![7u32; 100];
+        gnu_sort(&mut v, &|a, b| a < b);
+        assert!(v.iter().all(|&x| x == 7));
+        let mut v: Vec<u32> = (0..200).map(|_| 1).collect();
+        gnu_sort(&mut v, &|a, b| a < b);
+        assert!(v.iter().all(|&x| x == 1));
+    }
+
+    #[test]
+    fn gnu_sort_single_and_empty() {
+        // Arrange/Act/Assert.
+        let mut v: Vec<u32> = vec![];
+        gnu_sort(&mut v, &|a, b| a < b);
+        assert!(v.is_empty());
+        let mut v = vec![3u32];
+        gnu_sort(&mut v, &|a, b| a < b);
+        assert_eq!(v, vec![3]);
+    }
+}

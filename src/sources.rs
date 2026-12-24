@@ -271,10 +271,11 @@ fn index_uri(base: &str, dist: &str, metakey: &str) -> String {
 /// values are `apt-cache policy`-style origin strings
 /// (`<uri> <dist>/<component> <arch> Packages`).
 ///
-/// `native_arch` supplies the architecture for entries without an
-/// explicit `Architectures` field; `all` is always tried as well since
-/// apt emits `binary-all` indexes for `implicit:all`.
-pub fn origin_map(entries: &[SourceEntry], native_arch: &str) -> HashMap<String, String> {
+/// `archs` supplies the configured architectures (native + foreign,
+/// from `APT::Architectures`/dpkg) for entries without an explicit
+/// `Architectures` field; `all` is always tried as well since apt
+/// emits `binary-all` indexes for `implicit:all`.
+pub fn origin_map(entries: &[SourceEntry], archs: &[String]) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for e in entries {
         if e.is_src || e.components.is_empty() {
@@ -282,14 +283,16 @@ pub fn origin_map(entries: &[SourceEntry], native_arch: &str) -> HashMap<String,
         }
         let site = e.uri.trim_end_matches('/');
         for comp in &e.components {
-            let mut archs: Vec<String> = if e.archs.is_empty() {
-                vec![native_arch.to_string(), "all".to_string()]
+            let mut entry_archs: Vec<String> = if e.archs.is_empty() {
+                let mut a = archs.to_vec();
+                a.push("all".to_string());
+                a
             } else {
                 e.archs.clone()
             };
-            archs.sort();
-            archs.dedup();
-            for arch in archs {
+            entry_archs.sort();
+            entry_archs.dedup();
+            for arch in &entry_archs {
                 let metakey = if e.dist.ends_with('/') {
                     // flatMetaKey: "Packages" — describe is
                     // "$(RELEASE) Packages" with no component/arch.
@@ -395,7 +398,7 @@ mod tests {
             is_src: false,
         }];
         // Act
-        let map = origin_map(&entries, "amd64");
+        let map = origin_map(&entries, &["amd64".to_string()]);
         // Assert
         let d = describe(
             &map,
@@ -438,7 +441,7 @@ mod tests {
             is_src: false,
         }];
         // Act
-        let map = origin_map(&entries, "amd64");
+        let map = origin_map(&entries, &["amd64".to_string()]);
         // Assert: flat archive -> <uri><dist>Packages filename
         assert!(map.contains_key("flat.example.com_dists_Packages"));
     }

@@ -399,19 +399,23 @@ impl Preferences {
 
 // --- matching -----------------------------------------------------------
 
-/// pkgVersionMatch::ExpressionMatches — fnmatch(FNM_CASEFOLD); `/re/`
-/// regex pins are approximated by fnmatch on the inner text (no regex
-/// engine in this crate).
+/// pkgVersionMatch::ExpressionMatches — `/re/` compiles a POSIX ERE
+/// (REG_EXTENDED|REG_ICASE); anything else is fnmatch(FNM_CASEFOLD).
 fn expression_matches(pattern: &str, text: Option<&str>) -> bool {
     let Some(text) = text else {
         return false;
     };
-    let pat = if pattern.len() >= 2 && pattern.starts_with('/') && pattern.ends_with('/') {
-        &pattern[1..pattern.len() - 1]
-    } else {
-        pattern
-    };
-    fnmatch(pat, text)
+    if pattern.len() >= 2 && pattern.starts_with('/') && pattern.ends_with('/') {
+        return crate::ere::is_match(
+            &pattern[1..pattern.len() - 1],
+            text,
+            crate::ere::EreOpts {
+                icase: true,
+                newline_anchors: false,
+            },
+        );
+    }
+    crate::util::fnmatch(pattern, text)
 }
 
 /// pkgVersionMatch::MatchVer — case-insensitive equality, or prefix when
@@ -514,6 +518,19 @@ fn matcher_for(pin: &Pin) -> Matcher {
     }
 }
 
+/// `pkgVersionMatch(Type=Release)::FileMatch` on a PackageFile —
+/// the matcher behind `apt-cache depends pkg/release` selectors.
+/// Shares the pin release-condition semantics.
+pub fn release_selector_match(cache: &Cache, pf: u32, data: &str) -> bool {
+    let pin = Pin {
+        spec: PkgSpec::All,
+        ty: PinType::Release,
+        data: data.to_string(),
+        priority: 0,
+    };
+    file_match(cache, &pin, pf)
+}
+
 /// Does the pin's package selector apply to this package?
 fn spec_matches_pkg(cache: &Cache, spec: &PkgSpec, ver: u32) -> bool {
     let pkg = cache.ver_parent_pkg(ver);
@@ -575,6 +592,17 @@ fn file_match(cache: &Cache, pin: &Pin, pf: u32) -> bool {
         // `release *` carries no component/arch conditions — match.
         return true;
     }
+    if rm.ver.is_none()
+        && rm.origin.is_none()
+        && rm.archive.is_none()
+        && rm.codename.is_none()
+        && rm.label.is_none()
+        && rm.component.is_none()
+        && rm.arch.is_none()
+        && rm.simple.is_none()
+    {
+        return false;
+    }
     if rls != 0 {
         if let Some((pat, prefix)) = &rm.ver {
             let v = cache.rls_version(rls);
@@ -610,15 +638,16 @@ fn file_match(cache: &Cache, pin: &Pin, pf: u32) -> bool {
             }
         }
     } else {
-        // No release file (e.g. dpkg status): only the bare
-        // archive/codename spec can match, against Component.
-        if rm.ver.is_some()
-            || rm.origin.is_some()
-            || rm.archive.is_some()
-            || rm.codename.is_some()
-            || rm.label.is_some()
-        {
+        // No release file (e.g. dpkg status): versionmatch only lets
+        // the archive (`a=`) and bare release spec match Component;
+        // every other condition fails outright.
+        if rm.ver.is_some() || rm.origin.is_some() || rm.codename.is_some() || rm.label.is_some() {
             return false;
+        }
+        if let Some(a) = &rm.archive {
+            if !expression_matches(a, cache.pf_component(pf)) {
+                return false;
+            }
         }
         if let Some(s) = &rm.simple {
             if !expression_matches(s, cache.pf_component(pf)) {

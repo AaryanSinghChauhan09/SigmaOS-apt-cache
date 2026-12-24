@@ -31,7 +31,7 @@ const USAGE: &str = "usage: apt-cache [--lists DIR] <command>\n\
          \x20         --arch ARCH (native arch for pkgcache decode)\n\
          \x20 pkgcache-native: depends <pkg>, rdepends <pkg>, madison <pkg>, policy <pkg>,\n\
          \x20                   showpkg <pkg> [<pkg>...], unmet [pkg...], pkgnames [prefix],\n\
-         \x20                   dump, dotty [pkg...]\n\
+         \x20                   dump, dotty [pkg...], dumpavail\n\
          \x20                   policy options: --preferences FILE (repeatable),\n\
          \x20                   --no-preferences (ignore /etc/apt/preferences*)";
 
@@ -322,13 +322,8 @@ fn load_origin_map(sources_dir: Option<&PathBuf>) -> std::collections::HashMap<S
         .unwrap_or_else(|| PathBuf::from("/etc/apt"));
     let entries = sources::load_sources(&etc).unwrap_or_default();
     let cfg = config::system_config();
-    let arch = cfg.find("APT::Architecture", "").to_string();
-    let arch = if arch.is_empty() {
-        sigmaos_apt_cache::util::native_arch().unwrap_or_else(|| "amd64".to_string())
-    } else {
-        arch
-    };
-    sources::origin_map(&entries, &arch)
+    let archs = sigmaos_apt_cache::util::get_architectures(&cfg);
+    sources::origin_map(&entries, &archs)
 }
 
 /// `apt-cache madison <pkg>` — version table with index origins.
@@ -415,7 +410,7 @@ fn cmd_policy(args: &[String]) -> ExitCode {
         return fail(format!("package not found: {name}"));
     }
     let versions = cache.pkg_versions(pkg);
-    let candidate = candidate_version(&cache, &prefs, pkg);
+    let candidate = get_candidate_ver(&cache, &prefs, pkg);
     let candidate = if candidate != 0 {
         Some(candidate)
     } else {
@@ -440,7 +435,7 @@ fn cmd_policy(args: &[String]) -> ExitCode {
             continue;
         }
         let prio = prefs.version_priority(&cache, ver);
-        let marker = if Some(ver) == candidate {
+        let marker = if installed_ver != 0 && ver == installed_ver {
             " ***"
         } else {
             "    "
@@ -484,6 +479,40 @@ fn dep_type_name(t: u8) -> &'static str {
         "Enhances",
     ];
     TYPES.get(t as usize).copied().unwrap_or("")
+}
+
+/// `pkgPolicy::GetCandidateVer` — first version in VersionList order
+/// whose pin priority strictly beats all earlier ones; versions older
+/// than the installed one are skipped unless their priority is >= 1000.
+fn get_candidate_ver(
+    cache: &sigmaos_apt_cache::cache::Cache,
+    prefs: &sigmaos_apt_cache::preferences::Preferences,
+    pkg: u32,
+) -> u32 {
+    let cur = cache.pkg_cur_ver(pkg);
+    let mut cand = 0u32;
+    let mut cand_prio: i32 = -1;
+    for ver in cache.pkg_versions(pkg) {
+        let prio = prefs.version_priority(cache, ver);
+        if prio == 0 || prio <= cand_prio {
+            continue;
+        }
+        if cur != 0 && prio < 1000 {
+            let older = matches!(
+                sigmaos_apt_cache::debian_version_cmp(
+                    cache.ver_str(ver).unwrap_or(""),
+                    cache.ver_str(cur).unwrap_or("")
+                ),
+                Some(std::cmp::Ordering::Less)
+            );
+            if older {
+                continue;
+            }
+        }
+        cand_prio = prio;
+        cand = ver;
+    }
+    cand
 }
 
 /// Candidate version of a package under the given preferences —
@@ -710,6 +739,90 @@ fn cmd_dump(args: &[String]) -> ExitCode {
         println!(" Architecture: {}", dn(cache.pf_arch(pf)));
     }
     ExitCode::SUCCESS
+}
+
+/// First VerFile of `ver` whose package file lacks the NotSource
+/// flag — the VFList selection scan in DumpAvail.
+fn first_non_notsource_vf(cache: &sigmaos_apt_cache::cache::Cache, ver: u32) -> Option<(u32, u64)> {
+    cache
+        .ver_files(ver)
+        .into_iter()
+        .find(|(pf, _)| cache.pf_flags(*pf) & sigmaos_apt_cache::cache::flag::NOT_SOURCE == 0)
+}
+
+/// Raw stanza bytes at `offset`, excluding the blank-line separator —
+/// the span `pkgTagSection::GetSection` covers before its trailing
+/// newline trim.
+fn raw_stanza(bytes: &[u8], offset: u64) -> Option<&[u8]> {
+    let start = offset as usize;
+    if start >= bytes.len() {
+        return None;
+    }
+    let end = bytes[start..]
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|i| start + i)
+        .unwrap_or(bytes.len());
+    let mut e = end;
+    while e > start && matches!(bytes[e - 1], b'\n' | b'\r') {
+        e -= 1;
+    }
+    Some(&bytes[start..e])
+}
+
+fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// `pkgTagSection::Write(File, NULL, {Remove Status, Remove
+/// Config-Version})` — re-emit a stanza's fields in order, dropping
+/// Status/Config-Version, normalizing "Name: value" spacing exactly
+/// like apt's WriteTag.
+fn emit_not_source_stanza(raw: &[u8], out: &mut impl std::io::Write) -> std::io::Result<()> {
+    // Field start offsets: line 0 plus every line whose first byte is
+    // not space/tab (continuation lines extend the previous value).
+    let mut starts: Vec<usize> = Vec::new();
+    let mut ls = 0usize;
+    while ls < raw.len() {
+        if !matches!(raw[ls], b' ' | b'\t') {
+            starts.push(ls);
+        }
+        match raw[ls..].iter().position(|&b| b == b'\n') {
+            Some(i) => ls += i + 1,
+            None => break,
+        }
+    }
+    for (i, &fs) in starts.iter().enumerate() {
+        let fend = starts.get(i + 1).copied().unwrap_or(raw.len());
+        // first line of the field
+        let line_end = raw[fs..fend]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| fs + i)
+            .unwrap_or(fend);
+        let Some(colon) = raw[fs..line_end].iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = &raw[fs..fs + colon];
+        if name.eq_ignore_ascii_case(b"Status") || name.eq_ignore_ascii_case(b"Config-Version") {
+            continue;
+        }
+        let vstart = fs + colon + 1;
+        let mut vend = fend;
+        while vend > vstart && is_space(raw[vend - 1]) {
+            vend -= 1;
+        }
+        let value = &raw[vstart..vend];
+        out.write_all(name)?;
+        if value.is_empty() || is_space(value[0]) {
+            out.write_all(b":")?;
+        } else {
+            out.write_all(b": ")?;
+        }
+        out.write_all(value)?;
+        out.write_all(b"\n")?;
+    }
+    out.write_all(b"\n")
 }
 
 /// C++ iostream default formatting (`cout << double`) — 6 significant
@@ -971,6 +1084,93 @@ fn cmd_dotty(args: &[String]) -> ExitCode {
         }
     }
     println!("}}");
+    ExitCode::SUCCESS
+}
+
+/// `apt-cache dumpavail` — DumpAvail port: for every package with
+/// versions emit the candidate version's stanza (the installed version
+/// when there is no candidate), locality-sorted by (package file,
+/// offset) and streamed from the index files. Stanzas from NotSource
+/// files (e.g. dpkg status) are re-emitted with Status and
+/// Config-Version removed, matching pkgTagSection::Write.
+fn cmd_dumpavail(args: &[String]) -> ExitCode {
+    let o = match parse_pkgcache_opts(args) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let prefs = match load_preferences(&o.prefs) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let cache = match decode_pkgcache(&o.pkgcache, o.arch) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let n = cache.package_count as usize;
+    let mut vflist: Vec<Option<(u32, u64)>> = vec![None; n];
+    for pkg in cache.all_pkgs() {
+        if !cache.pkg_has_versions(pkg) {
+            continue;
+        }
+        let mut v = get_candidate_ver(&cache, &prefs, pkg);
+        if v == 0 {
+            let cur = cache.pkg_cur_ver(pkg);
+            if cur == 0 {
+                continue;
+            }
+            v = cur;
+        }
+        let mut vf = first_non_notsource_vf(&cache, v);
+        if vf.is_none() {
+            // Emit something for the status file only when some
+            // version of the package exists in a real index —
+            // otherwise dselect would mark it obsolete.
+            let any_indexed = cache
+                .pkg_versions(pkg)
+                .iter()
+                .any(|cv| first_non_notsource_vf(&cache, *cv).is_some());
+            if any_indexed {
+                vf = cache.ver_files(v).into_iter().next();
+            }
+        }
+        vflist[cache.pkg_id(pkg) as usize] = vf;
+    }
+    let mut entries: Vec<(u32, u64)> = vflist.into_iter().flatten().collect();
+    entries.sort_unstable();
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    use std::io::Write;
+    let mut i = 0usize;
+    while i < entries.len() {
+        let pf = entries[i].0;
+        let name = cache.pf_file_name(pf).unwrap_or("");
+        let bytes = match sigmaos_apt_cache::lists::decompress(std::path::Path::new(name)) {
+            Ok(b) => b,
+            Err(e) => return fail(format!("cannot read {name}: {e}")),
+        };
+        let not_source = cache.pf_flags(pf) & sigmaos_apt_cache::cache::flag::NOT_SOURCE != 0;
+        let mut j = i;
+        while j < entries.len() && entries[j].0 == pf {
+            if let Some(raw) = raw_stanza(&bytes, entries[j].1) {
+                if not_source {
+                    if emit_not_source_stanza(raw, &mut out).is_err() {
+                        return fail("failed writing stanza");
+                    }
+                } else if out
+                    .write_all(raw)
+                    .and_then(|()| out.write_all(b"\n\n"))
+                    .is_err()
+                {
+                    return fail("failed writing stanza");
+                }
+            }
+            j += 1;
+        }
+        i = j;
+    }
+    if out.flush().is_err() {
+        return fail("failed writing output");
+    }
     ExitCode::SUCCESS
 }
 
@@ -1267,60 +1467,537 @@ fn cmd_showsrc(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `apt-cache depends|rdepends <pkg>` over the pkgCache dep chains.
+// ---- depends / rdepends — ShowDepends port --------------------------
+
+/// pkgCache::DepType in the C locale — note "PreDepends" has no hyphen
+/// (the l10n string is not the deb822 field name).
+const DEP_TYPE_APT: [&str; 10] = [
+    "",
+    "Depends",
+    "PreDepends",
+    "Suggests",
+    "Recommends",
+    "Conflicts",
+    "Replaces",
+    "Obsoletes",
+    "Breaks",
+    "Enhances",
+];
+
+/// Result of `VersionSet::FromCommandLine` + the virtual-package set —
+/// a port of `CacheSetHelperVirtuals` state.
+#[derive(Default)]
+struct DepQuery {
+    /// Versions to display — `APT::VersionList` is a `std::list`
+    /// work-queue: `FromCommandLine` appends each argument's
+    /// pkg-index-ordered candidate versions, recursion appends at the
+    /// back, and `ShowDepends` pops from the front. Duplicates are
+    /// preserved.
+    vers: std::collections::VecDeque<u32>,
+    /// Packages that produced no version (pure virtuals / failed
+    /// selectors) — `helper.virtualPkgs`, a PackageSet ordered by
+    /// package index, printed as `<name>` at the end.
+    virtuals: std::collections::BTreeSet<u32>,
+}
+
+/// Selector/matcher state for `depends`/`rdepends` argument
+/// resolution — the `CacheSetHelperVirtuals` + `pkgVersionMatch` port.
+struct DepResolver<'a> {
+    cache: &'a sigmaos_apt_cache::cache::Cache,
+    cfg: &'a config::Config,
+    prefs: &'a sigmaos_apt_cache::preferences::Preferences,
+    /// Decompressed index files keyed by pkgfile index (TASK selector).
+    index_files: std::collections::HashMap<u32, Option<std::rc::Rc<Vec<u8>>>>,
+}
+
+impl<'a> DepResolver<'a> {
+    fn new(
+        cache: &'a sigmaos_apt_cache::cache::Cache,
+        cfg: &'a config::Config,
+        prefs: &'a sigmaos_apt_cache::preferences::Preferences,
+    ) -> Self {
+        Self {
+            cache,
+            cfg,
+            prefs,
+            index_files: std::collections::HashMap::new(),
+        }
+    }
+
+    /// `VersionContainerInterface::FromPackage` with the CANDIDATE
+    /// selector used by ShowDepends — inserts the candidate version,
+    /// or records the package as virtual when it has none.
+    fn insert_candidate(&mut self, out: &mut DepQuery, pkg: u32) {
+        let v = get_candidate_ver(self.cache, self.prefs, pkg);
+        if v == 0 {
+            out.virtuals.insert(pkg);
+        } else {
+            out.vers.push_back(v);
+        }
+    }
+
+    /// Decompressed bytes of a pkgfile's index (memoized).
+    fn index_bytes(&mut self, pf: u32) -> Option<std::rc::Rc<Vec<u8>>> {
+        if !self.index_files.contains_key(&pf) {
+            let bytes = self
+                .cache
+                .pf_file_name(pf)
+                .and_then(|n| sigmaos_apt_cache::lists::decompress(std::path::Path::new(n)).ok())
+                .map(std::rc::Rc::new);
+            self.index_files.insert(pf, bytes);
+        }
+        self.index_files.get(&pf).cloned().flatten()
+    }
+
+    /// `PackageFromTask` — groups whose native-arch package's candidate
+    /// version record matches `^Task:.*[, ]NAME([, ]|$)` (REG_NEWLINE,
+    /// case-sensitive). `pattern` already has the `^` suffix stripped.
+    fn packages_from_task(&mut self, pattern: &str, arch: &str) -> Vec<u32> {
+        let re = format!("^Task:.*[, ]{pattern}([, ]|$)");
+        let mut out = Vec::new();
+        for grp in self.cache.all_groups() {
+            let pkg = self.cache.grp_find_pkg(grp, arch);
+            if pkg == 0 {
+                continue;
+            }
+            let ver = get_candidate_ver(self.cache, self.prefs, pkg);
+            if ver == 0 {
+                continue;
+            }
+            let Some((pf, off)) = self.cache.ver_files(ver).into_iter().next() else {
+                continue;
+            };
+            let Some(bytes) = self.index_bytes(pf) else {
+                continue;
+            };
+            let Some(raw) = raw_stanza(&bytes, off) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(raw);
+            if sigmaos_apt_cache::ere::is_match(
+                &re,
+                &text,
+                sigmaos_apt_cache::ere::EreOpts {
+                    icase: false,
+                    newline_anchors: true,
+                },
+            ) {
+                out.push(pkg);
+            }
+        }
+        out
+    }
+
+    /// `PackageFromFnmatch`/`PackageFromRegEx` shared shape: strip an
+    /// `:arch` suffix (unless the suffix itself is a pattern), filter
+    /// group names, resolve each group's arch package.
+    fn packages_from_glob(
+        &self,
+        pattern: &str,
+        arch_charset: &str,
+        is_regex: bool,
+    ) -> Option<Vec<u32>> {
+        let meta: &[char] = if is_regex {
+            &['.', '?', '+', '*', '|', '[', '^', '$']
+        } else {
+            &['.', '?', '*', '[', ']', '!']
+        };
+        if !pattern.chars().any(|c| meta.contains(&c)) {
+            return None;
+        }
+        let mut pat = pattern.to_string();
+        let mut arch = "native".to_string();
+        let mut archfound = false;
+        if let Some(pos) = pat.rfind(':') {
+            let suffix = &pat[pos + 1..];
+            arch = suffix.to_string();
+            if !suffix.chars().any(|c| arch_charset.contains(c)) {
+                pat.truncate(pos);
+            } else {
+                arch = "native".to_string();
+            }
+            archfound = true;
+        }
+        let archs = sigmaos_apt_cache::util::get_architectures(self.cfg);
+        let barbarian: Vec<String> = self
+            .cfg
+            .find_vector("APT::BarbarianArchitectures", "", false)
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut out = Vec::new();
+        for grp in self.cache.all_groups() {
+            let gname = self.cache.grp_name(grp).unwrap_or("");
+            let matched = if is_regex {
+                sigmaos_apt_cache::ere::is_match(
+                    &pat,
+                    gname,
+                    sigmaos_apt_cache::ere::EreOpts {
+                        icase: true,
+                        newline_anchors: false,
+                    },
+                )
+            } else {
+                sigmaos_apt_cache::util::fnmatch(&pat, gname)
+            };
+            if !matched {
+                continue;
+            }
+            let mut pkg = self.cache.grp_find_pkg(grp, &arch);
+            if pkg == 0 && !archfound {
+                pkg = self
+                    .cache
+                    .grp_find_preferred_pkg(grp, true, &archs, &barbarian);
+            }
+            if pkg != 0 {
+                out.push(pkg);
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
+    /// `CacheSetHelper::PackageFromString` — first successful selector
+    /// in PATTERN → PACKAGENAME → TASK → FNMATCH → REGEX order.
+    /// PATTERN (`?`/`~` DSL) is not implemented and reports no match.
+    fn packages_from_string(&mut self, s: &str) -> Vec<u32> {
+        // PACKAGENAME
+        let pkgs = pkgs_from_pkgname(self.cache, self.cfg, s);
+        if !pkgs.is_empty() {
+            return pkgs;
+        }
+        // TASK: optional :arch suffix, then a trailing '^'.
+        let mut task = s.to_string();
+        let mut arch = "native".to_string();
+        if let Some(pos) = task.rfind(':') {
+            arch = task[pos + 1..].to_string();
+            task.truncate(pos);
+        }
+        if !task.is_empty() && task.ends_with('^') {
+            task.pop();
+            let found = self.packages_from_task(&task, &arch);
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        // FNMATCH then REGEX.
+        if let Some(v) = self.packages_from_glob(s, ".?*[]!", false) {
+            return v;
+        }
+        if let Some(v) = self.packages_from_glob(s, ".?+*|[^$", true) {
+            return v;
+        }
+        Vec::new()
+    }
+
+    /// `pkgVersionMatch::MatchVer` — case-insensitive prefix/equality.
+    fn match_ver(&self, text: Option<&str>, pat: &str, prefix: bool) -> bool {
+        let Some(text) = text else {
+            return false;
+        };
+        if text.len() < pat.len() || (!prefix && text.len() != pat.len()) {
+            return false;
+        }
+        text.get(..pat.len())
+            .is_some_and(|h| h.eq_ignore_ascii_case(pat))
+    }
+
+    /// `pkgVersionMatch::ExpressionMatches` — `/re/` ERE (icase) or
+    /// fnmatch casefold.
+    fn expr_matches(&self, pattern: &str, text: Option<&str>) -> bool {
+        let Some(text) = text else {
+            return false;
+        };
+        if pattern.len() >= 2 && pattern.starts_with('/') && pattern.ends_with('/') {
+            return sigmaos_apt_cache::ere::is_match(
+                &pattern[1..pattern.len() - 1],
+                text,
+                sigmaos_apt_cache::ere::EreOpts {
+                    icase: true,
+                    newline_anchors: false,
+                },
+            );
+        }
+        sigmaos_apt_cache::util::fnmatch(pattern, text)
+    }
+
+    /// `pkgVersionMatch::Find` — first version (then self-provide)
+    /// matching a `=version` or `/release` selector.
+    fn version_match_find(&self, pkg: u32, data: &str, is_release: bool) -> Option<u32> {
+        if !is_release {
+            let (pat, prefix) = match data.strip_suffix('*') {
+                Some(p) => (p, true),
+                None => (data, false),
+            };
+            for ver in self.cache.pkg_versions(pkg) {
+                let vs = self.cache.ver_str(ver).unwrap_or("");
+                if self.match_ver(Some(vs), pat, prefix) || self.expr_matches(pat, Some(vs)) {
+                    return Some(ver);
+                }
+            }
+            // Self-provides with a matching provide-version.
+            for prv in self.cache.pkg_provides(pkg) {
+                let pv = self.cache.prv_provide_version(prv).unwrap_or("");
+                if self.match_ver(Some(pv), pat, prefix) || self.expr_matches(pat, Some(pv)) {
+                    return Some(self.cache.prv_version(prv));
+                }
+            }
+            return None;
+        }
+        for ver in self.cache.pkg_versions(pkg) {
+            for (pf, _) in self.cache.ver_files(ver) {
+                if sigmaos_apt_cache::preferences::release_selector_match(self.cache, pf, data) {
+                    return Some(ver);
+                }
+            }
+        }
+        None
+    }
+
+    /// `VersionContainerInterface::FromString` — resolve one
+    /// `name[=ver|/rel|=installed|=candidate|=newest]` argument into
+    /// verset/virtuals.
+    fn versions_from_arg(&mut self, out: &mut DepQuery, arg: &str) {
+        let mut pkg = arg.to_string();
+        let mut ver = String::new();
+        let mut ver_is_rel = false;
+        let mut has_vertag = false;
+        if let Some(pos) = pkg.rfind(['/', '=']) {
+            ver = pkg[pos + 1..].to_string();
+            ver_is_rel = pkg.as_bytes()[pos] == b'/';
+            pkg.truncate(pos);
+            has_vertag = true;
+        }
+        // PackageFrom(STRING) — errors are suppressed (helper ShowError
+        // is false for ShowDepends).
+        let mut pkgs = self.packages_from_string(&pkg);
+        pkgs.sort_unstable();
+        pkgs.dedup();
+        for p in pkgs {
+            if !has_vertag {
+                self.insert_candidate(out, p);
+                continue;
+            }
+            let v = match ver.as_str() {
+                "installed" => {
+                    let c = self.cache.pkg_cur_ver(p);
+                    (c != 0).then_some(c)
+                }
+                "candidate" => {
+                    let c = get_candidate_ver(self.cache, self.prefs, p);
+                    (c != 0).then_some(c)
+                }
+                "newest" => {
+                    let c = self.cache.pkg_first_version(p);
+                    (c != 0).then_some(c)
+                }
+                _ => self.version_match_find(p, &ver, ver_is_rel),
+            };
+            match v {
+                Some(v) => {
+                    out.vers.push_back(v);
+                }
+                None => {
+                    out.virtuals.insert(p);
+                }
+            }
+        }
+    }
+}
+
+/// `pkgPrioSortList` comparator — Essential/Important-flagged packages
+/// sort last, then higher `Version::Priority` first, then package name.
+fn prio_compare(cache: &sigmaos_apt_cache::cache::Cache, a: u32, b: u32) -> std::cmp::Ordering {
+    use sigmaos_apt_cache::cache::{PKG_FLAG_ESSENTIAL, PKG_FLAG_IMPORTANT};
+    let (pa, pb) = (cache.ver_parent_pkg(a), cache.ver_parent_pkg(b));
+    let (fa, fb) = (cache.pkg_flags(pa), cache.pkg_flags(pb));
+    let (ea, eb) = (fa & PKG_FLAG_ESSENTIAL != 0, fb & PKG_FLAG_ESSENTIAL != 0);
+    if ea != eb {
+        return if ea {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Less
+        };
+    }
+    let (ia, ib) = (fa & PKG_FLAG_IMPORTANT != 0, fb & PKG_FLAG_IMPORTANT != 0);
+    if ia != ib {
+        return if ia {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Less
+        };
+    }
+    let (pra, prb) = (cache.ver_priority(a), cache.ver_priority(b));
+    if pra != prb {
+        return prb.cmp(&pra);
+    }
+    cache
+        .pkg_name(pa)
+        .unwrap_or("")
+        .cmp(cache.pkg_name(pb).unwrap_or(""))
+}
+
+/// `apt-cache depends` / `apt-cache rdepends` — port of
+/// `ShowDepends` in apt-private/private-depends.cc.
 fn cmd_dep_query(args: &[String], reverse: bool) -> ExitCode {
     let o = match parse_pkgcache_opts(args) {
         Ok(v) => v,
         Err(code) => return code,
     };
-    let (path, arch, pos) = (o.pkgcache, o.arch, o.pos);
-    let name = match pos.first() {
-        Some(n) => n.clone(),
-        None => return usage_code(),
+    let prefs = match load_preferences(&o.prefs) {
+        Ok(p) => p,
+        Err(code) => return code,
     };
-    let cache = match decode_pkgcache(&path, arch) {
+    let cache = match decode_pkgcache(&o.pkgcache, o.arch) {
         Ok(c) => c,
         Err(code) => return code,
     };
-    let grp = cache.find_grp(&name);
-    if grp == 0 {
-        return fail(format!("package not found: {name}"));
+    let cfg = config::system_config();
+    let mut resolver = DepResolver::new(&cache, &cfg, &prefs);
+    let mut query = DepQuery::default();
+    for arg in &o.pos {
+        resolver.versions_from_arg(&mut query, arg);
     }
-    let mut pkg = cache.grp_first_pkg(grp);
-    let mut found = false;
-    while pkg != 0 {
-        // PKG_NEXT can cross groups on hash collisions — verify membership.
-        if cache.pkg_group(pkg) != grp {
-            break;
-        }
-        found = true;
-        let parch = cache.pkg_arch(pkg).unwrap_or("");
+    if query.vers.is_empty() && query.virtuals.is_empty() {
+        eprintln!("E: No packages found");
+        return ExitCode::from(100);
+    }
+
+    let recurse = cfg.find_b("APT::Cache::RecurseDepends", false);
+    let installed = cfg.find_b("APT::Cache::Installed", false);
+    let important = cfg.find_b("APT::Cache::Important", false);
+    let show_dep_type = cfg.find_b("APT::Cache::ShowDependencyType", !reverse);
+    let show_version = cfg.find_b("APT::Cache::ShowVersion", false);
+    let show_pre = cfg.find_b("APT::Cache::ShowPre-Depends", true);
+    let show_dep = cfg.find_b("APT::Cache::ShowDepends", true);
+    let not_important = !important;
+    let show_sugg = cfg.find_b("APT::Cache::ShowSuggests", not_important);
+    let show_recomm = cfg.find_b("APT::Cache::ShowRecommends", not_important);
+    let show_repl = cfg.find_b("APT::Cache::ShowReplaces", not_important);
+    let show_conf = cfg.find_b("APT::Cache::ShowConflicts", not_important);
+    let show_breaks = cfg.find_b("APT::Cache::ShowBreaks", not_important);
+    let show_enh = cfg.find_b("APT::Cache::ShowEnhances", not_important);
+    let show_only_first_or = cfg.find_b("APT::Cache::ShowOnlyFirstOr", false);
+    let show_implicit = cfg.find_b("APT::Cache::ShowImplicit", false);
+
+    let n = cache.package_count as usize;
+    let mut shown = vec![false; n];
+    let mut verset = query.vers;
+    let mut virtuals = query.virtuals;
+
+    while let Some(ver) = verset.pop_front() {
+        let pkg = cache.ver_parent_pkg(ver);
+        shown[cache.pkg_id(pkg) as usize] = true;
+        println!("{}", pkg_fullname(&cache, pkg));
         if reverse {
-            for (t, pname, pver, clause) in cache.pkg_rdeps(pkg) {
-                let tname = sigmaos_apt_cache::cache::DEP_TYPE_NAMES
-                    .get(t as usize)
-                    .copied()
-                    .unwrap_or("");
-                println!("{name} ({parch})");
-                println!("  {tname}: {pname} {pver} requires {clause}");
-            }
+            println!("Reverse Depends:");
+        }
+        let pairs = if reverse {
+            cache.pkg_rev_deps(pkg)
         } else {
-            for ver in cache.pkg_versions(pkg) {
-                let vstr = cache.ver_str(ver).unwrap_or("");
-                println!("{name} {vstr} ({parch})");
-                for (t, clause) in cache.ver_dep_clauses(ver) {
-                    let tname = sigmaos_apt_cache::cache::DEP_TYPE_NAMES
-                        .get(t as usize)
-                        .copied()
-                        .unwrap_or("");
-                    println!("  {tname}: {clause}");
+            cache.ver_deps(ver)
+        };
+        let mut i = 0usize;
+        while i < pairs.len() {
+            let (dep, dd) = pairs[i];
+            let t = cache.dd_type(dd);
+            let type_ok = match t {
+                2 => show_pre,
+                1 => show_dep,
+                3 => show_sugg,
+                4 => show_recomm,
+                5 => show_conf,
+                6 => show_repl,
+                8 => show_breaks,
+                9 => show_enh,
+                _ => true,
+            };
+            if type_ok
+                && (show_implicit || !cache.dep_is_implicit(dep, dd))
+                && (!installed
+                    || cache.pkg_cur_ver(if reverse {
+                        cache.dep_parent_pkg(dep)
+                    } else {
+                        cache.dd_package(dd)
+                    }) != 0)
+            {
+                let trg = if reverse {
+                    cache.dep_parent_pkg(dep)
+                } else {
+                    cache.dd_package(dd)
+                };
+                let or_flag = cache.dd_compare_op(dd) & 0x10 != 0;
+                if or_flag && !show_only_first_or {
+                    print!(" |");
+                } else {
+                    print!("  ");
+                }
+                if show_dep_type {
+                    print!("{}: ", DEP_TYPE_APT.get(t as usize).copied().unwrap_or(""));
+                }
+                if cache.pkg_first_version(trg) == 0 {
+                    print!("<{}>", pkg_fullname(&cache, trg));
+                } else {
+                    print!("{}", pkg_fullname(&cache, trg));
+                }
+                if show_version && cache.dd_version(dd).is_some() {
+                    print!(
+                        " ({} {})",
+                        sigmaos_apt_cache::cache::Cache::comp_type_deb(cache.dd_compare_op(dd)),
+                        cache.dd_version(dd).unwrap_or("")
+                    );
+                }
+                println!();
+
+                if recurse && !shown[cache.pkg_id(trg) as usize] {
+                    shown[cache.pkg_id(trg) as usize] = true;
+                    let mut tmp = DepQuery::default();
+                    resolver.insert_candidate(&mut tmp, trg);
+                    verset.extend(tmp.vers);
+                    virtuals.extend(tmp.virtuals);
+                }
+
+                // AllTargets solutions, pkgPrioSortList order — libstdc++
+                // std::sort, since same-name arch variants compare equal
+                // and its permutation of ties is observable.
+                let mut list = cache.dep_all_targets(dep, dd);
+                sigmaos_apt_cache::util::gnu_sort(&mut list, &|&a, &b| {
+                    prio_compare(&cache, a, b) == std::cmp::Ordering::Less
+                });
+                for v in list {
+                    let vpkg = cache.ver_parent_pkg(v);
+                    // apt prints only the head version of each
+                    // *provider* package (target's own versions and
+                    // non-head provider versions are skipped).
+                    if v != cache.pkg_first_version(vpkg) || vpkg == cache.dd_package(dd) {
+                        continue;
+                    }
+                    println!("    {}", pkg_fullname(&cache, vpkg));
+                    if recurse && !shown[cache.pkg_id(vpkg) as usize] {
+                        shown[cache.pkg_id(vpkg) as usize] = true;
+                        let mut tmp = DepQuery::default();
+                        resolver.insert_candidate(&mut tmp, vpkg);
+                        verset.extend(tmp.vers);
+                        virtuals.extend(tmp.virtuals);
+                    }
                 }
             }
+            if show_only_first_or {
+                // Skip the rest of this or-group: while the *next*
+                // member carries Or... apt advances while the current
+                // D has Or, landing past the group.
+                while i + 1 < pairs.len() && (cache.dd_compare_op(pairs[i].1) & 0x10) != 0 {
+                    i += 1;
+                }
+            }
+            i += 1;
         }
-        pkg = cache.grp_next_pkg(grp, pkg);
     }
-    if !found {
-        return fail(format!("package not found: {name}"));
+    for pkg in &virtuals {
+        println!("<{}>", pkg_fullname(&cache, *pkg));
     }
     ExitCode::SUCCESS
 }
@@ -1364,6 +2041,7 @@ fn main() -> ExitCode {
                 | "pkgnames"
                 | "dump"
                 | "dotty"
+                | "dumpavail"
         )
     }) {
         let cmd = args[cpos].clone();
@@ -1378,6 +2056,7 @@ fn main() -> ExitCode {
             "pkgnames" => cmd_pkgnames(&rest),
             "dump" => cmd_dump(&rest),
             "dotty" => cmd_dotty(&rest),
+            "dumpavail" => cmd_dumpavail(&rest),
             _ => cmd_dep_query(&rest, false),
         };
     }
