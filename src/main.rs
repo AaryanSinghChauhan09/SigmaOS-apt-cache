@@ -30,7 +30,8 @@ const USAGE: &str = "usage: apt-cache [--lists DIR] <command>\n\
          \x20 global: --lists DIR, --pkgcache FILE (query binary cache instead of lists),\n\
          \x20         --arch ARCH (native arch for pkgcache decode)\n\
          \x20 pkgcache-native: depends <pkg>, rdepends <pkg>, madison <pkg>, policy <pkg>,\n\
-         \x20                   showpkg <pkg> [<pkg>...], unmet [pkg...], pkgnames [prefix]\n\
+         \x20                   showpkg <pkg> [<pkg>...], unmet [pkg...], pkgnames [prefix],\n\
+         \x20                   dump, dotty [pkg...]\n\
          \x20                   policy options: --preferences FILE (repeatable),\n\
          \x20                   --no-preferences (ignore /etc/apt/preferences*)";
 
@@ -741,6 +742,238 @@ fn print_hash_stats(label: &str, h: &sigmaos_apt_cache::cache::HashTableStats) {
     println!("  Shortest: {}", h.shortest);
 }
 
+/// Resolve a dotty-style package pattern to package indices — a port
+/// of `CacheSetHelper::PackageFromPackageName`: `name`, `name:arch`
+/// (with `all`/`native` mapping to APT::Architecture), arch specs via
+/// ArchSpec, `*` arch globs matching every arch variant. Empty on no
+/// match (caller reports the error like `canNotFindPkgName`).
+fn pkgs_from_pkgname(
+    cache: &sigmaos_apt_cache::cache::Cache,
+    cfg: &config::Config,
+    pattern: &str,
+) -> Vec<u32> {
+    let mut name = pattern.to_string();
+    let mut arch = String::new();
+    if let Some(pos) = name.rfind(':') {
+        arch = name[pos + 1..].to_string();
+        name.truncate(pos);
+        if arch == "all" || arch == "native" {
+            arch = cfg.find("APT::Architecture", "");
+        }
+    }
+    let grp = cache.find_grp(&name);
+    if grp == 0 {
+        return Vec::new();
+    }
+    if arch.is_empty() {
+        let archs = sigmaos_apt_cache::util::get_architectures(cfg);
+        let barbarian: Vec<String> = cfg
+            .find_vector("APT::BarbarianArchitectures", "", false)
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        let p = cache.grp_find_preferred_pkg(grp, true, &archs, &barbarian);
+        return if p == 0 { Vec::new() } else { vec![p] };
+    }
+    let spec = sigmaos_apt_cache::util::ArchSpec::new(cfg, &arch, true);
+    let is_global = arch.contains('*');
+    let mut out = Vec::new();
+    let mut pkg = cache.grp_find_pkg(grp, "any");
+    while pkg != 0 {
+        if cache.pkg_arch(pkg).is_some_and(|a| spec.matches(a)) {
+            out.push(pkg);
+            if !is_global {
+                break;
+            }
+        }
+        pkg = cache.grp_next_pkg(grp, pkg);
+    }
+    out
+}
+
+/// `apt-cache dotty` — GraphViz digraph of the pkgCache dependency
+/// graph. Port of cmdline/apt-cache.cc Dotty: a fixpoint pass marks
+/// packages ToShow/ToShowNR/DoneNR/Done emitting critical-dep edges
+/// (colored by dep type), then node shapes for finished packages.
+/// Args: plain names, `name,` (group 0), `name^` (group 1 = show but
+/// do not recurse); no args graphs the whole cache.
+fn cmd_dotty(args: &[String]) -> ExitCode {
+    let o = match parse_pkgcache_opts(args) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let cache = match decode_pkgcache(&o.pkgcache, o.arch) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let cfg = config::system_config();
+    // States: None=0, ToShow=1, ToShowNR=2, DoneNR=3, Done=4.
+    const NONE: u8 = 0;
+    const TO_SHOW: u8 = 1;
+    const TO_SHOW_NR: u8 = 2;
+    const DONE_NR: u8 = 3;
+    const DONE: u8 = 4;
+    const FORCE_NR: u8 = 1;
+    const SHAPES: [&str; 4] = ["hexagon", "triangle", "box", "diamond"];
+    let given_only = cfg.find_b("APT::Cache::GivenOnly", false);
+    let pkgs = cache.all_pkgs();
+    let n = cache.package_count as usize;
+    let mut show = vec![NONE; n];
+    let mut flags = vec![0u8; n];
+    let mut shape = vec![0u8; n];
+    for &p in &pkgs {
+        let id = cache.pkg_id(p) as usize;
+        shape[id] = match (cache.pkg_has_versions(p), cache.pkg_has_provides(p)) {
+            (false, false) => 0,
+            (false, true) => 1,
+            (true, false) => 2,
+            (true, true) => 3,
+        };
+    }
+    if o.pos.is_empty() {
+        for &p in &pkgs {
+            show[cache.pkg_id(p) as usize] = TO_SHOW;
+        }
+    } else {
+        for arg in &o.pos {
+            // PkgModifier postfixes, checked in order: "," -> group 0,
+            // "^" -> group 1 (ForceNR).
+            let mut group = 0u8;
+            let mut stripped = arg.as_str();
+            let mut modified = false;
+            for (id, suffix) in [(0u8, ","), (1u8, "^")] {
+                if stripped.ends_with(suffix) {
+                    stripped = &stripped[..stripped.len() - suffix.len()];
+                    group = id;
+                    modified = true;
+                    break;
+                }
+            }
+            if modified {
+                // A literal package named with the suffix wins and
+                // reverts to the fallback group.
+                let mut found = false;
+                for p in pkgs_from_pkgname(&cache, &cfg, arg) {
+                    show[cache.pkg_id(p) as usize] = TO_SHOW;
+                    found = true;
+                }
+                if found {
+                    continue;
+                }
+            }
+            // Unresolvable names are a NOTICE-level error upstream —
+            // silent by default, matching apt.
+            for p in pkgs_from_pkgname(&cache, &cfg, stripped) {
+                let id = cache.pkg_id(p) as usize;
+                show[id] = TO_SHOW;
+                if group == 1 {
+                    flags[id] |= FORCE_NR;
+                }
+            }
+        }
+    }
+    println!("digraph packages {{");
+    println!("concentrate=true;");
+    println!("size=\"30,40\";");
+    let mut act = true;
+    while act {
+        act = false;
+        for &pkg in &pkgs {
+            let id = cache.pkg_id(pkg) as usize;
+            if show[id] == NONE || show[id] >= DONE_NR {
+                continue;
+            }
+            if show[id] == TO_SHOW_NR || flags[id] & FORCE_NR != 0 {
+                // Pure provides and missing packages have no deps.
+                show[id] = if shape[id] == 0 || shape[id] == 1 {
+                    DONE
+                } else {
+                    DONE_NR
+                };
+            } else {
+                show[id] = DONE;
+            }
+            act = true;
+            if !cache.pkg_has_versions(pkg) || show[id] == DONE_NR {
+                continue;
+            }
+            let ver = cache.pkg_first_version(pkg);
+            for (_dep, dd) in cache.ver_deps(ver) {
+                let d_type = cache.dd_type(dd);
+                // IsNegative: Conflicts/Obsoletes/DpkgBreaks; critical
+                // adds Depends/PreDepends (DepIterator::IsCritical).
+                let is_negative = matches!(d_type, 5 | 7 | 8);
+                if !(is_negative || matches!(d_type, 1 | 2)) {
+                    continue;
+                }
+                let target = cache.dd_package(dd);
+                let tid = cache.pkg_id(target) as usize;
+                let op = cache.dd_compare_op(dd);
+                let dver = cache.dd_version(dd);
+                // Hit: any target version satisfies the constraint, or
+                // any provide-version FAILS it (apt's inverted check).
+                let mut hit = false;
+                for v in cache.pkg_versions(target) {
+                    if cache.check_dep(cache.ver_str(v).unwrap_or(""), op, dver) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if !hit {
+                    for prv in cache.pkg_provides(target) {
+                        if !cache.check_dep(cache.prv_provide_version(prv).unwrap_or(""), op, dver)
+                        {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+                let color = match d_type {
+                    5 | 7 | 8 => "[color=springgreen];",
+                    2 => "[color=blue];",
+                    _ => ";",
+                };
+                println!(
+                    "\"{}\" -> \"{}\"{}",
+                    pkg_fullname(&cache, pkg),
+                    pkg_fullname(&cache, target),
+                    color
+                );
+                if show[tid] <= DONE_NR {
+                    if !hit && is_negative {
+                        // Unsatisfiable conflicts show the edge but do
+                        // not recurse.
+                        if show[tid] == NONE && show[tid] != TO_SHOW {
+                            show[tid] = TO_SHOW_NR;
+                        }
+                    } else if given_only && show[tid] != TO_SHOW {
+                        show[tid] = TO_SHOW_NR;
+                    } else {
+                        show[tid] = TO_SHOW;
+                    }
+                }
+            }
+        }
+    }
+    for &pkg in &pkgs {
+        let id = cache.pkg_id(pkg) as usize;
+        if show[id] < DONE_NR {
+            continue;
+        }
+        let name = pkg_fullname(&cache, pkg);
+        if show[id] == DONE_NR {
+            println!(
+                "\"{name}\" [color=orange,shape={}];",
+                SHAPES[shape[id] as usize]
+            );
+        } else {
+            println!("\"{name}\" [shape={}];", SHAPES[shape[id] as usize]);
+        }
+    }
+    println!("}}");
+    ExitCode::SUCCESS
+}
+
 /// `apt-cache stats` — Stats port over the decoded pkgcache.
 fn cmd_stats(args: &[String]) -> ExitCode {
     let o = match parse_pkgcache_opts(args) {
@@ -1130,6 +1363,7 @@ fn main() -> ExitCode {
                 | "unmet"
                 | "pkgnames"
                 | "dump"
+                | "dotty"
         )
     }) {
         let cmd = args[cpos].clone();
@@ -1143,6 +1377,7 @@ fn main() -> ExitCode {
             "unmet" => cmd_unmet(&rest),
             "pkgnames" => cmd_pkgnames(&rest),
             "dump" => cmd_dump(&rest),
+            "dotty" => cmd_dotty(&rest),
             _ => cmd_dep_query(&rest, false),
         };
     }

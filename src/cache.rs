@@ -875,10 +875,26 @@ impl Cache {
         groups
     }
 
+    /// `Pkg->VersionList != 0` — the package has version records.
+    pub fn pkg_has_versions(&self, pkg_idx: u32) -> bool {
+        self.pkg_u32(pkg_idx, off::PKG_VER_LIST) != 0
+    }
+
+    /// Head of the package's version chain (0 when versionless) —
+    /// `Pkg.VersionList()` as an index.
+    pub fn pkg_first_version(&self, pkg_idx: u32) -> u32 {
+        self.pkg_u32(pkg_idx, off::PKG_VER_LIST)
+    }
+
+    /// `Pkg->ProvidesList != 0` — the package provides something.
+    pub fn pkg_has_provides(&self, pkg_idx: u32) -> bool {
+        self.pkg_u32(pkg_idx, off::PKG_PROVIDES) != 0
+    }
+
     /// `debVersioningSystem::CheckDep` — does `pkg_ver` satisfy the
     /// `(op, dep_ver)` constraint? An absent/empty `dep_ver` is always
     /// satisfied; an absent `pkg_ver` never is.
-    fn check_dep(&self, pkg_ver: &str, op: u8, dep_ver: Option<&str>) -> bool {
+    pub fn check_dep(&self, pkg_ver: &str, op: u8, dep_ver: Option<&str>) -> bool {
         let dv = dep_ver.unwrap_or("");
         if dv.is_empty() {
             return true;

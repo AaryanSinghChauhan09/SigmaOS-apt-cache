@@ -30,6 +30,8 @@ sigmaos-apt-cache unmet [pkg...]           # unmet dependency report (all versio
 sigmaos-apt-cache pkgnames [prefix]        # package names in pkgCache order
 sigmaos-apt-cache dump                     # raw pkgCache dump (versions, deps,
                                            # descs, package files, release files)
+sigmaos-apt-cache dotty [pkg...]           # GraphViz digraph of the dep graph
+                                           # (`,`/`^` arg suffixes like apt)
 # policy honors apt_preferences pins (/etc/apt/preferences*);
 # override with --preferences FILE or disable with --no-preferences
 # origins resolve via sources.list parsing; --sources DIR overrides /etc/apt
