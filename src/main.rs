@@ -29,7 +29,8 @@ const USAGE: &str = "usage: apt-cache [--lists DIR] <command>\n\
          \x20                   options: --arch ARCH, --apt-version VER (verify XXH3 hash)\n\
          \x20 global: --lists DIR, --pkgcache FILE (query binary cache instead of lists),\n\
          \x20         --arch ARCH (native arch for pkgcache decode)\n\
-         \x20 pkgcache-native: depends <pkg>, rdepends <pkg>, madison <pkg>, policy <pkg>\n\
+         \x20 pkgcache-native: depends <pkg>, rdepends <pkg>, madison <pkg>, policy <pkg>,\n\
+         \x20                   showpkg <pkg> [<pkg>...]\n\
          \x20                   policy options: --preferences FILE (repeatable),\n\
          \x20                   --no-preferences (ignore /etc/apt/preferences*)";
 
@@ -474,6 +475,162 @@ fn cmd_policy(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// pkgCache::PkgIterator::FullName(Pretty=true) — bare name for
+/// all/any/native arch, `name:arch` otherwise.
+fn pkg_fullname(cache: &sigmaos_apt_cache::cache::Cache, pkg: u32) -> String {
+    let name = cache.pkg_name(pkg).unwrap_or("?");
+    let arch = cache.pkg_arch(pkg).unwrap_or("");
+    if arch == "all" || arch == "any" || arch == cache.native_arch() {
+        name.to_string()
+    } else {
+        format!("{name}:{arch}")
+    }
+}
+
+/// Resolve a `name` or `name:arch` query to a package index, mirroring
+/// apt's FindPkg: explicit arch selects that arch, otherwise the
+/// preferred (native) package.
+fn resolve_pkg(cache: &sigmaos_apt_cache::cache::Cache, query: &str) -> u32 {
+    let (name, arch) = match query.rsplit_once(':') {
+        Some((n, a)) if !a.is_empty() => (n, Some(a)),
+        _ => (query, None),
+    };
+    let grp = cache.find_grp(name);
+    if grp == 0 {
+        return 0;
+    }
+    match arch {
+        Some(a) => cache.grp_find_pkg(grp, a),
+        None => cache.grp_find_preferred_pkg(grp, true, &[], &[]),
+    }
+}
+
+/// `apt-cache showpkg <pkg> [<pkg>...]` — DumpPackage port: version
+/// table with index files, description languages, reverse deps,
+/// dependencies, provides, and reverse provides.
+fn cmd_showpkg(args: &[String]) -> ExitCode {
+    let o = match parse_pkgcache_opts(args) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let (path, arch, pos) = (o.pkgcache, o.arch, o.pos);
+    if pos.is_empty() {
+        return usage_code();
+    }
+    let cache = match decode_pkgcache(&path, arch) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    for name in &pos {
+        let pkg = resolve_pkg(&cache, name);
+        if pkg == 0 {
+            // apt's PackageList::FromCommandLine silently skips names
+            // that match nothing.
+            continue;
+        }
+        println!("Package: {}", pkg_fullname(&cache, pkg));
+        println!("Versions: ");
+        for ver in cache.pkg_versions(pkg) {
+            let vstr = cache.ver_str(ver).unwrap_or("");
+            if vstr.is_empty() {
+                continue;
+            }
+            print!("{vstr}");
+            for (pf, _off) in cache.ver_files(ver) {
+                print!(" ({})", cache.pf_file_name(pf).unwrap_or(""));
+            }
+            println!();
+            for desc in cache.ver_descs(ver) {
+                println!(
+                    " Description Language: {}",
+                    cache.desc_lang(desc).unwrap_or("")
+                );
+                for (pf, _off) in cache.desc_files(desc) {
+                    println!(
+                        "                 File: {}",
+                        cache.pf_file_name(pf).unwrap_or("")
+                    );
+                }
+                println!(
+                    "                  MD5: {}",
+                    cache.desc_md5(desc).unwrap_or("")
+                );
+            }
+            println!();
+        }
+        println!();
+        println!("Reverse Depends: ");
+        for (dep, dd) in cache.pkg_rev_deps(pkg) {
+            let parent_ver = cache.dep_parent_ver(dep);
+            let parent_pkg = if parent_ver != 0 {
+                cache.ver_parent_pkg(parent_ver)
+            } else {
+                0
+            };
+            let target_pkg = cache.dd_package(dd);
+            print!(
+                "  {},{}",
+                pkg_fullname(&cache, parent_pkg),
+                pkg_fullname(&cache, target_pkg)
+            );
+            if let Some(tv) = cache.dd_version(dd) {
+                println!(" {tv}");
+            } else {
+                println!();
+            }
+        }
+        println!("Dependencies: ");
+        for ver in cache.pkg_versions(pkg) {
+            let vstr = cache.ver_str(ver).unwrap_or("");
+            if vstr.is_empty() {
+                continue;
+            }
+            print!("{vstr} - ");
+            for (_dep, dd) in cache.ver_deps(ver) {
+                print!(
+                    "{} ({} {}) ",
+                    pkg_fullname(&cache, cache.dd_package(dd)),
+                    cache.dd_compare_op(dd),
+                    cache.dd_version(dd).unwrap_or("(null)")
+                );
+            }
+            println!();
+        }
+        println!("Provides: ");
+        for ver in cache.pkg_versions(pkg) {
+            let vstr = cache.ver_str(ver).unwrap_or("");
+            if vstr.is_empty() {
+                continue;
+            }
+            print!("{vstr} - ");
+            for prv in cache.ver_provides(ver) {
+                print!(
+                    "{} (= {}) ",
+                    pkg_fullname(&cache, cache.prv_parent_pkg(prv)),
+                    cache.prv_provide_version(prv).unwrap_or("")
+                );
+            }
+            println!();
+        }
+        println!("Reverse Provides: ");
+        for prv in cache.pkg_provides(pkg) {
+            let owner_ver = cache.prv_version(prv);
+            let owner_pkg = if owner_ver != 0 {
+                cache.ver_parent_pkg(owner_ver)
+            } else {
+                0
+            };
+            println!(
+                "{} {} (= {})",
+                pkg_fullname(&cache, owner_pkg),
+                cache.ver_str(owner_ver).unwrap_or(""),
+                cache.prv_provide_version(prv).unwrap_or("")
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// `apt-cache showsrc <pkg> [<pkg>...]` — source records from `Sources`
 /// indexes in the lists dir. Matches `Package:` names and `Binary:`
 /// entries like apt's pkgSrcRecords::Find; `src:` prefix restricts to
@@ -611,10 +768,12 @@ fn main() -> ExitCode {
         }
         return cmd_pkgcache(&rest);
     }
-    if let Some(cpos) = args
-        .iter()
-        .position(|a| matches!(a.as_str(), "depends" | "rdepends" | "madison" | "policy"))
-    {
+    if let Some(cpos) = args.iter().position(|a| {
+        matches!(
+            a.as_str(),
+            "depends" | "rdepends" | "madison" | "policy" | "showpkg"
+        )
+    }) {
         let cmd = args[cpos].clone();
         let mut rest = args.clone();
         rest.remove(cpos);
@@ -622,6 +781,7 @@ fn main() -> ExitCode {
             "rdepends" => cmd_dep_query(&rest, true),
             "madison" => cmd_madison(&rest),
             "policy" => cmd_policy(&rest),
+            "showpkg" => cmd_showpkg(&rest),
             _ => cmd_dep_query(&rest, false),
         };
     }

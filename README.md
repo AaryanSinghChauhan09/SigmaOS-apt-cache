@@ -20,6 +20,9 @@ sigmaos-apt-cache depends <pkg>            # dep clauses over pkgcache.bin (all 
 sigmaos-apt-cache rdepends <pkg>           # reverse dependencies over pkgcache.bin
 sigmaos-apt-cache madison <pkg>            # version table with index origins
 sigmaos-apt-cache policy <pkg>             # installed/candidate + version table
+sigmaos-apt-cache showpkg <pkg> [<pkg>...] # DumpPackage port: versions, desc langs,
+                                           # reverse deps, deps, provides
+sigmaos-apt-cache showsrc <pkg>            # source records from Sources indexes
 # policy honors apt_preferences pins (/etc/apt/preferences*);
 # override with --preferences FILE or disable with --no-preferences
 # origins resolve via sources.list parsing; --sources DIR overrides /etc/apt
