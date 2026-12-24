@@ -173,7 +173,7 @@ mod tests {
 
     const STANZA: &str = "Package: bash\n\
 Version: 5.3-2ubuntu1\n\
-Binary: bash bash-doc bash-completion\n\
+Binary: bash, bash-doc, bash-completion\n\
 Directory: pool/main/b/bash\n\
 Files:\n\
  d41d8cd98f00b204e9800998ecf8427e 12345 main/bash_5.3-2ubuntu1.dsc\n\n\
