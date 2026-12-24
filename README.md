@@ -28,6 +28,8 @@ sigmaos-apt-cache showsrc <pkg>            # source records from Sources indexes
 sigmaos-apt-cache unmet [pkg...]           # unmet dependency report (all versions,
                                            # or candidate versions of named pkgs)
 sigmaos-apt-cache pkgnames [prefix]        # package names in pkgCache order
+sigmaos-apt-cache dump                     # raw pkgCache dump (versions, deps,
+                                           # descs, package files, release files)
 # policy honors apt_preferences pins (/etc/apt/preferences*);
 # override with --preferences FILE or disable with --no-preferences
 # origins resolve via sources.list parsing; --sources DIR overrides /etc/apt

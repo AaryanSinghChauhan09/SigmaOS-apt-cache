@@ -628,6 +628,89 @@ fn cmd_unmet(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `apt-cache dump` — Dump port: versioning-system label, every
+/// package/version with first index file, dep targets, description
+/// languages, then the PackageFile table. Arguments are ignored,
+/// matching apt.
+fn cmd_dump(args: &[String]) -> ExitCode {
+    let o = match parse_pkgcache_opts(args) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let cache = match decode_pkgcache(&o.pkgcache, o.arch) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    fn dn(s: Option<&str>) -> &str {
+        s.unwrap_or("(null)")
+    }
+    println!("Using Versioning System: {}", cache.ver_sys_label);
+    for pkg in cache.all_pkgs() {
+        println!("Package: {}", pkg_fullname(&cache, pkg));
+        for ver in cache.pkg_versions(pkg) {
+            println!(" Version: {}", dn(cache.ver_str(ver)));
+            let vfs = cache.ver_files(ver);
+            let vf_name = vfs
+                .first()
+                .map(|(pf, _)| dn(cache.pf_file_name(*pf)))
+                .unwrap_or("(null)");
+            println!("     File: {vf_name}");
+            for (_dep, dd) in cache.ver_deps(ver) {
+                println!(
+                    "  Depends: {} {}",
+                    pkg_fullname(&cache, cache.dd_package(dd)),
+                    dn(cache.dd_version(dd))
+                );
+            }
+            for desc in cache.ver_descs(ver) {
+                println!(" Description Language: {}", dn(cache.desc_lang(desc)));
+                let dfs = cache.desc_files(desc);
+                let df_name = dfs
+                    .first()
+                    .map(|(pf, _)| dn(cache.pf_file_name(*pf)))
+                    .unwrap_or("(null)");
+                println!("                 File: {df_name}");
+                println!("                  MD5: {}", dn(cache.desc_md5(desc)));
+            }
+        }
+    }
+    for pf in cache.pkg_files() {
+        let rls = cache.pf_release(pf);
+        // PkgFileIterator accessors fall back to Component()/NULL when
+        // the file has no ReleaseFile.
+        let archive = if rls == 0 {
+            cache.pf_component(pf)
+        } else {
+            cache.rls_archive(rls)
+        };
+        let rls_field = |f: fn(&sigmaos_apt_cache::cache::Cache, u32) -> Option<&str>| {
+            if rls == 0 {
+                None
+            } else {
+                f(&cache, rls)
+            }
+        };
+        println!("File: {}", dn(cache.pf_file_name(pf)));
+        println!(" Type: {}", dn(cache.pf_index_type(pf)));
+        println!(" Size: {}", cache.pf_size(pf));
+        println!(" ID: {}", cache.pf_id(pf));
+        // map_flags_t is uint8_t — iostream prints it as a raw char.
+        println!(" Flags: {}", (cache.pf_flags(pf) as char));
+        println!(
+            " Time: {}",
+            sigmaos_apt_cache::util::time_rfc1123(cache.pf_mtime(pf))
+        );
+        println!(" Archive: {}", dn(archive));
+        println!(" Component: {}", dn(cache.pf_component(pf)));
+        println!(" Version: {}", dn(rls_field(|c, r| c.rls_version(r))));
+        println!(" Origin: {}", dn(rls_field(|c, r| c.rls_origin(r))));
+        println!(" Site: {}", dn(rls_field(|c, r| c.rls_site(r))));
+        println!(" Label: {}", dn(rls_field(|c, r| c.rls_label(r))));
+        println!(" Architecture: {}", dn(cache.pf_arch(pf)));
+    }
+    ExitCode::SUCCESS
+}
+
 /// C++ iostream default formatting (`cout << double`) — 6 significant
 /// digits, `%g`-style.
 fn fmt_g6(v: f64) -> String {
@@ -1039,7 +1122,14 @@ fn main() -> ExitCode {
     if let Some(cpos) = args.iter().position(|a| {
         matches!(
             a.as_str(),
-            "depends" | "rdepends" | "madison" | "policy" | "showpkg" | "unmet" | "pkgnames"
+            "depends"
+                | "rdepends"
+                | "madison"
+                | "policy"
+                | "showpkg"
+                | "unmet"
+                | "pkgnames"
+                | "dump"
         )
     }) {
         let cmd = args[cpos].clone();
@@ -1052,6 +1142,7 @@ fn main() -> ExitCode {
             "showpkg" => cmd_showpkg(&rest),
             "unmet" => cmd_unmet(&rest),
             "pkgnames" => cmd_pkgnames(&rest),
+            "dump" => cmd_dump(&rest),
             _ => cmd_dep_query(&rest, false),
         };
     }
