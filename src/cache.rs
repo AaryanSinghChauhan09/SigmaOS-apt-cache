@@ -508,6 +508,11 @@ impl Cache {
     pub fn grp_name(&self, idx: u32) -> Option<&str> {
         self.str_at(self.g(idx, off::GRP_NAME))
     }
+    /// `Group::ID` — the unique group index used for DFList/PatternMatch
+    /// slotting in `apt-cache search`.
+    pub fn grp_id(&self, idx: u32) -> u32 {
+        self.g(idx, off::GRP_ID)
+    }
     pub fn pkg_arch(&self, idx: u32) -> Option<&str> {
         self.str_at(self.p(idx, off::PKG_ARCH))
     }

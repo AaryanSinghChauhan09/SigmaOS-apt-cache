@@ -32,6 +32,10 @@ sigmaos-apt-cache dump                     # raw pkgCache dump (versions, deps,
                                            # descs, package files, release files)
 sigmaos-apt-cache dotty [pkg...]           # GraphViz digraph of the dep graph
                                            # (`,`/`^` arg suffixes like apt)
+sigmaos-apt-cache search <ere> [...]       # regex search over names + long
+                                           # descriptions (apt Search port:
+                                           # translated descs, provider
+                                           # inheritance, DescFile ordering)
 # policy honors apt_preferences pins (/etc/apt/preferences*);
 # override with --preferences FILE or disable with --no-preferences
 # origins resolve via sources.list parsing; --sources DIR overrides /etc/apt

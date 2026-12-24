@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use sigmaos_apt_cache::config;
+use sigmaos_apt_cache::util;
 use sigmaos_apt_cache::{load_dir, PackageCache};
 
 const DEFAULT_LISTS: &str = "/var/lib/apt/lists";
@@ -1840,6 +1841,400 @@ fn prio_compare(cache: &sigmaos_apt_cache::cache::Cache, a: u32, b: u32) -> std:
         .cmp(cache.pkg_name(pb).unwrap_or(""))
 }
 
+// --- apt-cache search (private-search.cc Search port) --------------------
+
+/// `isspace_ascii` — C locale whitespace.
+fn is_isspace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// `pkgTagSection::FindS`/`FindInternal` — locate `key:` (key match is
+/// case-sensitive for known keys like `Description`, case-insensitive
+/// for extension keys like `Description-en`, per apt's BetaHash +
+/// strncasecmp path) and return the raw field value: leading
+/// whitespace after the colon is skipped (crossing newlines only when
+/// followed by a space), continuation lines keep their interior
+/// whitespace verbatim, and only the value's trailing whitespace is
+/// trimmed. Later duplicate fields win, like apt's index overwrite.
+fn stanza_field(stanza: &str, key: &str, icase: bool) -> Option<String> {
+    let bytes = stanza.as_bytes();
+    let mut result: Option<String> = None;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let line_end = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| pos + i)
+            .unwrap_or(bytes.len());
+        // Only non-indented lines can start a field; indented lines
+        // are continuations of the previous value.
+        if !is_isspace(bytes[pos]) {
+            let line = &bytes[pos..line_end];
+            if let Some(colon) = line.iter().position(|&b| b == b':') {
+                let name = {
+                    let mut e = colon;
+                    while e > 0 && is_isspace(line[e - 1]) {
+                        e -= 1;
+                    }
+                    &line[..e]
+                };
+                let matched = if icase {
+                    name.eq_ignore_ascii_case(key.as_bytes())
+                } else {
+                    name == key.as_bytes()
+                };
+                if matched {
+                    // Skip whitespace after the colon; a newline ends the
+                    // value unless the next line continues with ' '.
+                    let mut i = pos + colon + 1;
+                    let mut empty = false;
+                    while i < bytes.len() && is_isspace(bytes[i]) {
+                        if bytes[i] == b'\n' && (i + 1 >= bytes.len() || bytes[i + 1] != b' ') {
+                            empty = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !empty {
+                        // Value runs to the next non-indented line.
+                        let mut end = bytes.len();
+                        let mut scan = i;
+                        while let Some(nl) = bytes[scan..].iter().position(|&b| b == b'\n') {
+                            let ls = scan + nl + 1;
+                            if ls >= bytes.len() {
+                                break;
+                            }
+                            if !is_isspace(bytes[ls]) {
+                                end = ls;
+                                break;
+                            }
+                            scan = ls;
+                        }
+                        let mut e = end;
+                        while e > i && is_isspace(bytes[e - 1]) {
+                            e -= 1;
+                        }
+                        result = Some(String::from_utf8_lossy(&bytes[i..e]).into_owned());
+                    } else {
+                        result = Some(String::new());
+                    }
+                }
+            }
+        }
+        pos = line_end + 1;
+    }
+    result
+}
+
+/// `debRecordParserBase::LongDesc("")` — resolve the description field:
+/// `Description-<lang>` for each configured language (`Description`
+/// as fallback for `en`), then bare `Description`.
+fn record_long_desc(stanza: &str, langs: &[String]) -> String {
+    for l in langs {
+        if let Some(v) = stanza_field(stanza, &format!("Description-{l}"), true) {
+            if !v.is_empty() {
+                return v;
+            }
+        }
+        if l == "en" {
+            if let Some(v) = stanza_field(stanza, "Description", false) {
+                if !v.is_empty() {
+                    return v;
+                }
+            }
+        }
+    }
+    stanza_field(stanza, "Description", false).unwrap_or_default()
+}
+
+/// `VerIterator::TranslatedDescriptionForLanguage`.
+fn desc_for_lang(cache: &sigmaos_apt_cache::cache::Cache, ver: u32, lang: &str) -> u32 {
+    for d in cache.ver_descs(ver) {
+        if cache.desc_lang(d).unwrap_or("") == lang {
+            return d;
+        }
+    }
+    if lang == "en" {
+        return desc_for_lang(cache, ver, "");
+    }
+    0
+}
+
+/// `VerIterator::TranslatedDescription` — configured languages, then
+/// the untranslated record, then the first description record.
+fn translated_description(
+    cache: &sigmaos_apt_cache::cache::Cache,
+    langs: &[String],
+    ver: u32,
+) -> u32 {
+    for l in langs {
+        let d = desc_for_lang(cache, ver, l);
+        if d != 0 {
+            return d;
+        }
+    }
+    let d = desc_for_lang(cache, ver, "");
+    if d != 0 {
+        return d;
+    }
+    cache.ver_descs(ver).first().copied().unwrap_or(0)
+}
+
+/// `TranslatedDescriptionsList` — one desc per configured language,
+/// falling back to `TranslatedDescription` when none matched.
+fn translated_descs(
+    cache: &sigmaos_apt_cache::cache::Cache,
+    langs: &[String],
+    ver: u32,
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    for l in langs {
+        let d = desc_for_lang(cache, ver, l);
+        if d != 0 {
+            out.push(d);
+        }
+    }
+    if out.is_empty() {
+        let d = translated_description(cache, langs, ver);
+        if d != 0 {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// Decompressed bytes of a pkgfile's index, memoized per command run.
+fn search_file_bytes(
+    cache: &sigmaos_apt_cache::cache::Cache,
+    files: &mut std::collections::HashMap<u32, Option<std::rc::Rc<Vec<u8>>>>,
+    pf: u32,
+) -> Option<std::rc::Rc<Vec<u8>>> {
+    files.entry(pf).or_insert_with(|| {
+        cache
+            .pf_file_name(pf)
+            .and_then(|n| sigmaos_apt_cache::lists::decompress(std::path::Path::new(n)).ok())
+            .map(std::rc::Rc::new)
+    });
+    files.get(&pf).cloned().flatten()
+}
+
+/// DFList slot — mirrors `ExDescFile` (DescFile file+offset, version,
+/// group id).
+#[derive(Clone, Copy)]
+struct SearchEntry {
+    pf: u32,
+    off: u64,
+    ver: u32,
+    grp: u32,
+}
+
+/// `apt-cache search` — regex (ERE, case-insensitive) over package
+/// names and long descriptions, `name - shortdesc` output in
+/// DescFile-locality order.
+fn cmd_search(args: &[String]) -> ExitCode {
+    use std::io::Write;
+    let o = match parse_pkgcache_opts(args) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    if o.pos.is_empty() {
+        eprintln!("E: You must give at least one search pattern");
+        return ExitCode::from(100);
+    }
+    let prefs = match load_preferences(&o.prefs) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let cache = match decode_pkgcache(&o.pkgcache, o.arch) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let cfg = config::system_config();
+    let num_patterns = o.pos.len();
+    let patterns: Vec<sigmaos_apt_cache::ere::Ere> = o
+        .pos
+        .iter()
+        .map(|p| sigmaos_apt_cache::ere::Ere::new(p))
+        .collect();
+    let ere_opts = sigmaos_apt_cache::ere::EreOpts {
+        icase: true,
+        newline_anchors: false,
+    };
+    let names_only = cfg.find_b("APT::Cache::NamesOnly", false);
+    let langs = util::get_languages(&cfg, false);
+    let archs = util::get_architectures(&cfg);
+    let barbarian: Vec<String> = cfg
+        .find_vector("APT::BarbarianArchitectures", "", false)
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    // Decompressed index-file cache shared by all stanza lookups.
+    let mut files: std::collections::HashMap<u32, Option<std::rc::Rc<Vec<u8>>>> =
+        std::collections::HashMap::new();
+
+    // Group-count-sized DFList + per-group pattern-match bitmap.
+    let slot_count = cache.group_count as usize + 1;
+    let mut df_list: Vec<Option<SearchEntry>> = vec![None; slot_count];
+    let mut pattern_match = vec![false; slot_count * num_patterns];
+
+    for grp in cache.all_groups() {
+        let gid = cache.grp_id(grp) as usize;
+        let offset = gid * num_patterns;
+        let mut unmatched = 0usize;
+        let mut matched = 0usize;
+        let gname = cache.grp_name(grp).unwrap_or("");
+        for (i, pat) in patterns.iter().enumerate() {
+            if pattern_match[offset + i] {
+                matched += 1;
+            } else if pat.is_match(gname, ere_opts) {
+                pattern_match[offset + i] = true;
+            } else {
+                unmatched += 1;
+            }
+        }
+        if matched == num_patterns {
+            continue;
+        }
+        // Doing names only, drop any that don't match..
+        if names_only && unmatched == num_patterns {
+            continue;
+        }
+        let pkg = cache.grp_find_preferred_pkg(grp, true, &archs, &barbarian);
+        if pkg == 0 {
+            continue;
+        }
+        let ver = get_candidate_ver(&cache, &prefs, pkg);
+        if ver != 0 {
+            let d = translated_description(&cache, &langs, ver);
+            if d != 0 {
+                if let Some(&(pf, off)) = cache.desc_files(d).first() {
+                    df_list[gid] = Some(SearchEntry {
+                        pf,
+                        off,
+                        ver,
+                        grp: gid as u32,
+                    });
+                }
+            } else {
+                continue;
+            }
+        }
+        if unmatched == num_patterns {
+            continue;
+        }
+        // Providers of this group's name inherit its match bits and
+        // get their own DFList slots.
+        for prv in cache.pkg_provides(pkg) {
+            let owner_pkg = cache.ver_parent_pkg(cache.prv_version(prv));
+            let pv = get_candidate_ver(&cache, &prefs, owner_pkg);
+            if pv == 0 {
+                continue;
+            }
+            let d = translated_description(&cache, &langs, pv);
+            if d == 0 {
+                continue;
+            }
+            let Some(&(pf, off)) = cache.desc_files(d).first() else {
+                continue;
+            };
+            let pg = cache.pkg_group(owner_pkg);
+            let pid = cache.grp_id(pg) as usize;
+            df_list[pid] = Some(SearchEntry {
+                pf,
+                off,
+                ver: pv,
+                grp: pid as u32,
+            });
+            for i in 0..num_patterns {
+                pattern_match[pid * num_patterns + i] |= pattern_match[offset + i];
+            }
+        }
+    }
+
+    // LocalitySort: order by (pkgfile, offset); empty slots sort last.
+    let mut entries: Vec<SearchEntry> = df_list.into_iter().flatten().collect();
+    entries.sort_by_key(|e| (e.pf, e.off));
+
+    for e in entries {
+        let gid = e.grp as usize;
+        let offset = gid * num_patterns;
+        if !names_only {
+            // LongDesc matching for patterns not already satisfied
+            // by the package name — with apt's SkipDescription quirk:
+            // a description that fails one pattern is skipped for
+            // all later patterns.
+            let mut desc_texts: Vec<String> = Vec::new();
+            let mut skip = Vec::new();
+            for d in translated_descs(&cache, &langs, e.ver) {
+                let mut text = String::new();
+                if let Some(&(pf, off)) = cache.desc_files(d).first() {
+                    if let Some(bytes) = search_file_bytes(&cache, &mut files, pf) {
+                        if let Some(raw) = raw_stanza(&bytes, off) {
+                            text = record_long_desc(&String::from_utf8_lossy(raw), &langs);
+                        }
+                    }
+                }
+                desc_texts.push(text);
+                skip.push(false);
+            }
+            let mut all_found = true;
+            for i in 0..num_patterns {
+                if pattern_match[offset + i] {
+                    continue;
+                }
+                let mut found = false;
+                for (k, text) in desc_texts.iter().enumerate() {
+                    if !skip[k] {
+                        if patterns[i].is_match(text, ere_opts) {
+                            found = true;
+                            pattern_match[offset + i] = true;
+                        } else {
+                            skip[k] = true;
+                        }
+                    }
+                }
+                if !found {
+                    all_found = false;
+                    break;
+                }
+            }
+            if !all_found {
+                continue;
+            }
+        }
+        let mut matched_all = true;
+        for i in 0..num_patterns {
+            if !pattern_match[offset + i] {
+                matched_all = false;
+                break;
+            }
+        }
+        if !matched_all {
+            continue;
+        }
+        // Name - ShortDesc from the DescFile record.
+        let Some(bytes) = search_file_bytes(&cache, &mut files, e.pf) else {
+            continue;
+        };
+        let Some(raw) = raw_stanza(&bytes, e.off) else {
+            continue;
+        };
+        let stanza = String::from_utf8_lossy(raw);
+        let name = stanza_field(&stanza, "Package", false).unwrap_or_default();
+        let short = record_long_desc(&stanza, &langs)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        println!("{name} - {short}");
+    }
+    if std::io::stdout().flush().is_err() {
+        return ExitCode::from(100);
+    }
+    ExitCode::SUCCESS
+}
+
 /// `apt-cache depends` / `apt-cache rdepends` — port of
 /// `ShowDepends` in apt-private/private-depends.cc.
 fn cmd_dep_query(args: &[String], reverse: bool) -> ExitCode {
@@ -2060,14 +2455,27 @@ fn main() -> ExitCode {
             _ => cmd_dep_query(&rest, false),
         };
     }
-    // `apt-cache stats` reads pkgcache.bin (like real apt); the
+    // `apt-cache stats`/`search` read pkgcache.bin (like real apt); the
     // lists-mode record count remains available via `--lists DIR`.
-    if args.iter().any(|a| a == "stats") && !args.iter().any(|a| a == "--lists") {
-        let mut rest = args.clone();
-        if let Some(p) = rest.iter().position(|a| a == "stats") {
+    if !args.iter().any(|a| a == "--lists") {
+        let pos_stats = args.iter().position(|a| a == "stats");
+        let pos_search = args.iter().position(|a| a == "search");
+        let cmd_pos = match (pos_stats, pos_search) {
+            (Some(s), Some(r)) => Some(s.min(r)),
+            (Some(s), None) => Some(s),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        };
+        if let Some(p) = cmd_pos {
+            let cmd = args[p].as_str();
+            let mut rest = args.clone();
             rest.remove(p);
+            return if cmd == "stats" {
+                cmd_stats(&rest)
+            } else {
+                cmd_search(&rest)
+            };
         }
-        return cmd_stats(&rest);
     }
     let (cache, rest) = match load_cache(&args) {
         Ok(v) => v,
@@ -2107,5 +2515,72 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => usage(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stanza_field_preserves_interior_whitespace() {
+        // Arrange: apt's FindInternal trims only the value's trailing
+        // whitespace — spaces before interior newlines and leading
+        // spaces on later continuation lines are kept verbatim.
+        let stanza =
+            "Package: p\nDescription: short desc \n long line1\n\tlong line2\nVersion: 1\n";
+        // Act
+        let v = stanza_field(stanza, "Description", false).unwrap();
+        // Assert
+        assert_eq!(v, "short desc \n long line1\n\tlong line2");
+    }
+
+    #[test]
+    fn stanza_field_skips_empty_first_line() {
+        // Arrange: "Description:\n cont" — the newline is crossed
+        // because the next line starts with a space, so the value
+        // begins at the continuation's first non-space byte.
+        let stanza = "Package: ia32-libs\nDescription:\n Meta-package which depends on all common 32bit libs\n\n";
+        // Act
+        let v = stanza_field(stanza, "Description", false).unwrap();
+        // Assert
+        assert_eq!(v, "Meta-package which depends on all common 32bit libs");
+    }
+
+    #[test]
+    fn stanza_field_extension_keys_are_icase() {
+        // Arrange: unknown keys go through BetaHash + strncasecmp.
+        let stanza = "Package: p\ndescription-en: Bonjour\n";
+        // Act + Assert
+        assert_eq!(
+            stanza_field(stanza, "Description-en", true).as_deref(),
+            Some("Bonjour")
+        );
+        // Known keys (Description) are case-sensitive.
+        assert_eq!(stanza_field(stanza, "description", false), None);
+    }
+
+    #[test]
+    fn stanza_field_last_duplicate_wins() {
+        // Arrange: apt's AlphaIndexes overwrite keeps the last field.
+        let stanza = "Package: p\nDescription: first\nDescription: second\n";
+        // Act + Assert
+        assert_eq!(
+            stanza_field(stanza, "Description", false).as_deref(),
+            Some("second")
+        );
+    }
+
+    #[test]
+    fn record_long_desc_prefers_language_then_description() {
+        // Arrange: langs order decides; "en" falls back to bare
+        // Description before later languages are tried? No — each
+        // language is tried in order with its own en fallback.
+        let stanza = "Package: p\nDescription-fr: salut\nDescription: hello\n";
+        let langs = vec!["fr".to_string(), "en".to_string()];
+        // Act + Assert
+        assert_eq!(record_long_desc(stanza, &langs), "salut");
+        let langs_en = vec!["en".to_string()];
+        assert_eq!(record_long_desc(stanza, &langs_en), "hello");
     }
 }

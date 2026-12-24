@@ -8,10 +8,10 @@
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-apt-cache` · Version `0.1.0` · Kind `package_manager` · Category `Package Management`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
-- **Test Evidence:** 64 tests (60 lib + 4 integration); pkgcache-native commands verified byte-identical to apt-cache 3.2.2 on a fresh pkgcache: depends/rdepends (full ShowDepends port: VersionList FIFO ordering, CacheSetHelperVirtuals selectors, /re/ ERE pins, pkgPrioSortList via libstdc++ std::sort port — incl. lib.* 340k-line and python3.* outputs, zero diff), madison, policy (with apt_preferences pins + sources.list origins), showsrc, showpkg, unmet (full 13167-line scan + named queries), pkgnames, stats (full inventory + hash tables), dump (full 1.65M-line dump, zero diff), dumpavail (2M-line output, zero diff on fresh cache), dotty (619k-line full graph + arg/modifier variants, zero diff)
-- **Next Milestone:** dep-graph traversal commands (apt-get-style install simulation); remaining apt-cache subcommands (grep, search/show pkgcache-mode fidelity)
+- **Test Evidence:** 72 tests; pkgcache-native commands verified byte-identical to apt-cache 3.2.2 on a fresh pkgcache: depends/rdepends (full ShowDepends port: VersionList FIFO ordering, CacheSetHelperVirtuals selectors, /re/ ERE pins, pkgPrioSortList via libstdc++ std::sort port — incl. lib.* 340k-line and python3.* outputs, zero diff), madison, policy (with apt_preferences pins + sources.list origins), showsrc, showpkg, unmet (full 13167-line scan + named queries), pkgnames, stats (full inventory + hash tables), dump (full 1.65M-line dump, zero diff), dumpavail (2M-line output, zero diff on fresh cache), dotty (619k-line full graph + arg/modifier variants, zero diff), search (full Search port: ERE patterns, PatternMatch bitmap, TranslatedDescriptionsList, provider inheritance, LocalitySort — zero diff incl. 82.5k-line full dump, multi-pattern, regex, UTF-8)
+- **Next Milestone:** dep-graph traversal commands (apt-get-style install simulation); remaining apt-cache subcommands (grep, show pkgcache-mode stanza fidelity)
 - **Primary Language & Build:** `Rust` (`Cargo.toml`)
-- **Codebase Footprint:** 8 source file(s), 1 dedicated test file(s), Unit/Inline Tests: Yes (25 lib + 7 integration)
+- **Codebase Footprint:** 8 source file(s), 1 dedicated test file(s), Unit/Inline Tests: Yes
 - **Rust Safety Guard:** Yes (`#![forbid(unsafe_code)]` present)
 - **Cargo Crates:** `flate2`, `twox-hash`, `xz2`, `zstd`
 - **CI Workflows:** `ci.yml`, `component-ci.yml`

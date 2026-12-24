@@ -496,25 +496,53 @@ fn emit(ast: &Ast, states: &mut Vec<State>) -> (usize, Vec<Patch>) {
     }
 }
 
+/// A compiled ERE — parse once, match many times (regcomp/regexec).
+pub struct Ere {
+    states: Vec<State>,
+    start: usize,
+}
+
+impl Ere {
+    /// Compile `pattern`. Invalid patterns are accepted leniently,
+    /// matching the parser's error recovery.
+    pub fn new(pattern: &str) -> Self {
+        let mut p = Parser {
+            s: pattern.chars().collect(),
+            i: 0,
+            bol_ok: true,
+        };
+        let ast = p.parse_alt();
+        let mut states = vec![State::Match]; // state 0 = Match
+        let (entry, outs) = emit(&ast, &mut states);
+        if entry == usize::MAX {
+            // Epsilon pattern (empty regex) matches everywhere: a
+            // Split-free NFA whose start is Match itself.
+            return Self {
+                states,
+                start: usize::MAX,
+            };
+        }
+        for o in outs {
+            patch(&mut states, o, 0);
+        }
+        Self {
+            states,
+            start: entry,
+        }
+    }
+
+    /// regexec — unanchored search; `true` on any match.
+    pub fn is_match(&self, text: &str, opts: EreOpts) -> bool {
+        if self.start == usize::MAX {
+            return true;
+        }
+        run(&self.states, self.start, text, opts)
+    }
+}
+
 /// Compile `pattern` to an NFA and run the Pike VM over `text`.
 pub fn is_match(pattern: &str, text: &str, opts: EreOpts) -> bool {
-    let mut p = Parser {
-        s: pattern.chars().collect(),
-        i: 0,
-        bol_ok: true,
-    };
-    let ast = p.parse_alt();
-    let mut states = vec![State::Match]; // state 0 = Match
-    let (entry, outs) = emit(&ast, &mut states);
-    if entry == usize::MAX {
-        // Epsilon pattern (empty regex) matches everywhere.
-        return true;
-    }
-    let start = entry;
-    for o in outs {
-        patch(&mut states, o, 0);
-    }
-    run(&states, start, text, opts)
+    Ere::new(pattern).is_match(text, opts)
 }
 
 fn run(states: &[State], start: usize, text: &str, opts: EreOpts) -> bool {
