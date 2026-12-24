@@ -18,6 +18,7 @@ pub mod defaults;
 pub mod lists;
 /// apt-pkg helper ports: fnmatch, arch specs, language/variant lists.
 pub mod preferences;
+pub mod sources;
 pub mod util;
 
 pub use lists::{load_dir, parse_packages, ListsError};

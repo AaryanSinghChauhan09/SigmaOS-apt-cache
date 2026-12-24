@@ -186,16 +186,24 @@ fn usage_code() -> ExitCode {
     ExitCode::from(2)
 }
 
+/// Parsed pkgcache-command options.
+struct PkgOpts {
+    pkgcache: String,
+    arch: Option<String>,
+    pos: Vec<String>,
+    prefs: PrefOpts,
+    sources_dir: Option<PathBuf>,
+}
+
 /// Shared option parsing for pkgcache-backed commands: `--pkgcache FILE`,
 /// `--arch ARCH`, `--preferences FILE` (repeatable), `--no-preferences`,
-/// plus positional args.
-fn parse_pkgcache_opts(
-    args: &[String],
-) -> Result<(String, Option<String>, Vec<String>, PrefOpts), ExitCode> {
+/// `--sources DIR`, plus positional args.
+fn parse_pkgcache_opts(args: &[String]) -> Result<PkgOpts, ExitCode> {
     let mut path = DEFAULT_PKCACHE.to_string();
     let mut arch = None;
     let mut pos = Vec::new();
     let mut prefs = PrefOpts::default();
+    let mut sources_dir = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -212,6 +220,10 @@ fn parse_pkgcache_opts(
                 None => return Err(fail("--preferences requires a file")),
             },
             "--no-preferences" => prefs.disabled = true,
+            "--sources" => match it.next() {
+                Some(d) => sources_dir = Some(PathBuf::from(d)),
+                None => return Err(fail("--sources requires a directory")),
+            },
             s if !s.starts_with('-') => pos.push(s.to_string()),
             _ => {
                 eprintln!("apt-cache: unknown option: {a}");
@@ -219,7 +231,13 @@ fn parse_pkgcache_opts(
             }
         }
     }
-    Ok((path, arch, pos, prefs))
+    Ok(PkgOpts {
+        pkgcache: path,
+        arch,
+        pos,
+        prefs,
+        sources_dir,
+    })
 }
 
 /// Where `policy` gets its apt_preferences pins.
@@ -266,10 +284,20 @@ fn decode_pkgcache(
         .map_err(|e| fail(format!("cannot decode {path}: {e:?}")))
 }
 
-/// Origin string for a version's index file, madison-style:
-/// "<site> <codename>/<component> <arch> Packages" when release info
-/// is available, else the raw index path.
-fn version_origin(cache: &sigmaos_apt_cache::cache::Cache, pf: u32) -> String {
+/// Origin string for a version's index file, madison-style. Prefers
+/// the sources.list-derived Describe (`<uri> <dist>/<component>
+/// <arch> Packages`) — the same string real apt prints — then falls
+/// back to ReleaseFile fields, then the raw index path.
+fn version_origin(
+    cache: &sigmaos_apt_cache::cache::Cache,
+    pf: u32,
+    origins: &std::collections::HashMap<String, String>,
+) -> String {
+    if let Some(fname) = cache.pf_file_name(pf) {
+        if let Some(d) = sigmaos_apt_cache::sources::describe(origins, fname) {
+            return d;
+        }
+    }
     let rls = cache.pf_release(pf);
     if rls != 0 {
         let site = cache.rls_site(rls).unwrap_or("");
@@ -283,12 +311,31 @@ fn version_origin(cache: &sigmaos_apt_cache::cache::Cache, pf: u32) -> String {
     cache.pf_file_name(pf).unwrap_or("").to_string()
 }
 
+/// Build the pkgcache-FileName → Describe map from the system sources
+/// (`/etc/apt` by default; `--sources DIR` overrides for testing).
+fn load_origin_map(sources_dir: Option<&PathBuf>) -> std::collections::HashMap<String, String> {
+    use sigmaos_apt_cache::sources;
+    let etc = sources_dir
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("/etc/apt"));
+    let entries = sources::load_sources(&etc).unwrap_or_default();
+    let cfg = config::system_config();
+    let arch = cfg.find("APT::Architecture", "").to_string();
+    let arch = if arch.is_empty() {
+        sigmaos_apt_cache::util::native_arch().unwrap_or_else(|| "amd64".to_string())
+    } else {
+        arch
+    };
+    sources::origin_map(&entries, &arch)
+}
+
 /// `apt-cache madison <pkg>` — version table with index origins.
 fn cmd_madison(args: &[String]) -> ExitCode {
-    let (path, arch, pos, _prefs) = match parse_pkgcache_opts(args) {
+    let o = match parse_pkgcache_opts(args) {
         Ok(v) => v,
         Err(code) => return code,
     };
+    let (path, arch, pos, sources_dir) = (o.pkgcache, o.arch, o.pos, o.sources_dir);
     let name = match pos.first() {
         Some(n) => n.clone(),
         None => return usage_code(),
@@ -297,24 +344,36 @@ fn cmd_madison(args: &[String]) -> ExitCode {
         Ok(c) => c,
         Err(code) => return code,
     };
+    let origins = load_origin_map(sources_dir.as_ref());
     let grp = cache.find_grp(&name);
     if grp == 0 {
         return fail(format!("package not found: {name}"));
     }
-    let mut pkg = cache.grp_first_pkg(grp);
+    // apt's PackageList::FromString resolves to the preferred
+    // (native-arch) package; only real index files print — the
+    // dpkg-status VerFile is skipped because it is not a SrcList index.
+    let pkg = cache.grp_find_preferred_pkg(grp, true, &[], &[]);
+    if pkg == 0 {
+        return fail(format!("package not found: {name}"));
+    }
     let mut any = false;
-    while pkg != 0 {
-        if cache.pkg_group(pkg) != grp {
-            break;
+    for ver in cache.pkg_versions(pkg) {
+        let vstr = cache.ver_str(ver).unwrap_or("");
+        if vstr.is_empty() {
+            continue;
         }
-        any = true;
-        for ver in cache.pkg_versions(pkg) {
-            let vstr = cache.ver_str(ver).unwrap_or("");
-            for (pf, _off) in cache.ver_files(ver) {
-                println!("{name} | {vstr} | {}", version_origin(&cache, pf));
+        for (pf, _off) in cache.ver_files(ver) {
+            if cache.pf_release(pf) == 0 {
+                continue;
             }
+            any = true;
+            println!(
+                "{:>10} | {:>10} | {}",
+                name,
+                vstr,
+                version_origin(&cache, pf, &origins)
+            );
         }
-        pkg = cache.grp_next_pkg(grp, pkg);
     }
     if !any {
         return fail(format!("package not found: {name}"));
@@ -325,10 +384,12 @@ fn cmd_madison(args: &[String]) -> ExitCode {
 /// `apt-cache policy <pkg>` — installed/candidate + version table with
 /// apt_preferences pin priorities (pkgPolicy::GetPriority port).
 fn cmd_policy(args: &[String]) -> ExitCode {
-    let (path, arch, pos, pref_opts) = match parse_pkgcache_opts(args) {
+    let o = match parse_pkgcache_opts(args) {
         Ok(v) => v,
         Err(code) => return code,
     };
+    let (path, arch, pos, sources_dir) = (o.pkgcache, o.arch, o.pos, o.sources_dir);
+    let pref_opts = o.prefs;
     let name = match pos.first() {
         Some(n) => n.clone(),
         None => return usage_code(),
@@ -337,6 +398,7 @@ fn cmd_policy(args: &[String]) -> ExitCode {
         Ok(p) => p,
         Err(code) => return code,
     };
+    let origins = load_origin_map(sources_dir.as_ref());
     let cache = match decode_pkgcache(&path, arch) {
         Ok(c) => c,
         Err(code) => return code,
@@ -404,7 +466,7 @@ fn cmd_policy(args: &[String]) -> ExitCode {
                 println!(
                     "        {} {}",
                     prefs.file_priority(&cache, pf),
-                    version_origin(&cache, pf)
+                    version_origin(&cache, pf, &origins)
                 );
             }
         }
@@ -414,10 +476,11 @@ fn cmd_policy(args: &[String]) -> ExitCode {
 
 /// `apt-cache depends|rdepends <pkg>` over the pkgCache dep chains.
 fn cmd_dep_query(args: &[String], reverse: bool) -> ExitCode {
-    let (path, arch, pos, _prefs) = match parse_pkgcache_opts(args) {
+    let o = match parse_pkgcache_opts(args) {
         Ok(v) => v,
         Err(code) => return code,
     };
+    let (path, arch, pos) = (o.pkgcache, o.arch, o.pos);
     let name = match pos.first() {
         Some(n) => n.clone(),
         None => return usage_code(),
