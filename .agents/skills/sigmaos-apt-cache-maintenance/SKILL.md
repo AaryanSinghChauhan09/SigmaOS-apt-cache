@@ -25,12 +25,19 @@ Use this skill whenever modifying `SigmaOS-apt-cache` code, tests, manifests, or
 
 ## 2. Current Status
 
-- **Working State:** Implemented — apt-cache CLI/library present; faithful-port audit pending
-- **Maturity:** Functional; pre-parity-audit
-- **Test Evidence:** 23 cargo tests; differential parity vs installed apt reference tooling not yet audited (tracked in wiki REMAINING_WORK.md)
-- **Next Milestone:** Audit/differential-verify against the installed apt-family reference, then port gaps
+- **Working State:** Implemented — pkgcache-native commands verified **byte-identical to apt-cache 3.2.2** on a fresh `pkgcache.bin`
+- **Maturity:** Implemented
+- **Test Evidence:** 72 cargo tests; live differential parity (zero diff) for `depends`/`rdepends` (incl. 340k-line `lib.*`), `madison`, `policy` (apt_preferences pins + sources.list origins), `showsrc`, `showpkg`, `unmet` (13k-line scan), `pkgnames`, `stats`, `dump` (1.65M lines), `dumpavail` (2M lines), `dotty` (619k-line graph), `search` (82.5k-line full dump, multi-pattern, regex, UTF-8)
+- **Next Milestone:** `show` pkgcache-mode stanza fidelity (`DisplayRecordV1` translated-description surgery), `-o` option support, dep-graph traversal (apt-get-style install simulation)
 - **CI Workflows:** .github/workflows/ci.yml
-- **Git State:** `main` @ ddd5810 clean, pushed
+- **Git State:** `main` clean, pushed
+
+### Differential-parity traps (learned the hard way)
+
+- **Stale `pkgcache.bin`**: `/var/cache/apt/pkgcache.bin` can lag the Packages indexes — apt lazily rebuilds in memory while this tool reads the file. Always differential-test against a fresh cache built via `apt-get -o Dir::Cache=/tmp/aptcache update` and pass `--pkgcache /tmp/aptcache/pkgcache.bin` to both tools.
+- **`APT::VersionList` is FIFO** (`VersionContainer<std::list>`), not sorted — insertion order is package-index order, duplicates preserved.
+- **libstdc++ `std::sort` is unstable** — `pkgPrioSortList` ties (arch variants) need `util::gnu_sort`, a faithful introsort port.
+- **`pkgTagSection::FindS` folding**: interior whitespace (trailing spaces before newlines, leading spaces on later continuation lines) is preserved verbatim; only the value's trailing whitespace is trimmed; `Description:\n cont` resolves to `cont`; extension keys (`Description-*`) match case-insensitively, known keys case-sensitively; last duplicate field wins.
 
 ## 3. Rules & Guidelines
 
