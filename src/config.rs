@@ -1733,6 +1733,26 @@ fn load_config_path(cfg: &mut Config, path: &str, depth: usize) {
 /// builtin init ops with `@ARCH@`/`@BINARY@`/`@STATUS@` placeholders
 /// resolved, then `Dir::Etc::parts` (apt.conf.d) and `Dir::Etc::main`
 /// in upstream read order, then the system ops.
+/// Command-line `-o`/`--option` overrides (`Conf->Set` in
+/// cmndline.cc). Applied at the end of [`system_config`] so they win
+/// over every config file, matching upstream ordering (pkgInitConfig
+/// runs before `CmdL.Parse`).
+static CLI_OVERRIDES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+> = std::sync::OnceLock::new();
+
+/// Record a `-o Name=Value` override. Later duplicates replace earlier
+/// ones, like repeated `Conf->Set` calls.
+pub fn cli_override(name: &str, value: &str) {
+    CLI_OVERRIDES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(name.to_string(), value.to_string());
+}
+
+/// `pkgInitConfig` + `BinarySpecificConfiguration` + command-line
+/// `-o` overrides.
 pub fn system_config() -> Config {
     let mut cfg = Config::new();
     let arch = crate::util::native_arch().unwrap_or_default();
@@ -1760,6 +1780,12 @@ pub fn system_config() -> Config {
         if cnd {
             cfg.cnd_set(name, value);
         } else {
+            cfg.set(name, value);
+        }
+    }
+    if let Some(overrides) = CLI_OVERRIDES.get() {
+        let map = overrides.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, value) in map.iter() {
             cfg.set(name, value);
         }
     }

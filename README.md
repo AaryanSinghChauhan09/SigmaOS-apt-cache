@@ -11,6 +11,7 @@
 ```sh
 apt-cache [--lists DIR] search <query>   # substring search over name+description
 apt-cache [--lists DIR] show <package>    # show package record(s)
+apt-cache -o APT::Cache::AllVersions=0 show <pkg>  # -o/--option config overrides
 apt-cache [--lists DIR] stats             # cache statistics
 apt-cache --pkgcache FILE stats           # full pkgCache stats (real apt behavior)
 apt-cache --lists DIR stats               # record count from lists indexes

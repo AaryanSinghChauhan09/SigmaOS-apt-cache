@@ -5,6 +5,7 @@
 //! (`/var/lib/apt/lists`, or `--lists DIR` / `$SIGMAOS_APT_LISTS`)
 //! and answers `search`, `show`, and `stats` queries.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -775,6 +776,323 @@ fn is_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
+/// `pkgTagSection::Scan` section bounds for `GetRec`: bytes from
+/// `offset` through the whole `\n`/`\r` run that terminates the stanza
+/// (the separator before the next record). Returns `None` when no
+/// record terminator exists — upstream `Scan` fails the same way.
+fn record_section(bytes: &[u8], offset: u64) -> Option<&[u8]> {
+    let start = offset as usize;
+    if start >= bytes.len() {
+        return None;
+    }
+    let len = bytes.len();
+    let mut pos = start;
+    while let Some(nl) = bytes[pos..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map(|i| pos + i)
+    {
+        // Double-newline check: '\n', then any '\r's, then '\n'.
+        let mut q = nl;
+        while q + 1 < len && bytes[q + 1] == b'\r' {
+            q += 1;
+        }
+        if q + 1 < len && bytes[q + 1] == b'\n' {
+            // TrimRecord(false): consume the entire newline run.
+            let mut stop = q;
+            while stop < len && matches!(bytes[stop], b'\n' | b'\r') {
+                stop += 1;
+            }
+            return Some(&bytes[start..stop]);
+        }
+        pos = nl + 1;
+    }
+    None
+}
+
+/// `findDescriptionField` — index of the 'D' in the next
+/// `\nDescription` occurrence at/after `from`. Prefix match, so it
+/// also hits `Description-md5`, `Description-en`, etc.
+fn find_desc_field(buf: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i + 12 <= buf.len() {
+        if buf[i] == b'\n' && &buf[i + 1..i + 12] == b"Description" {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `skipDescription` — index just past the '\n' ending the description
+/// block. Continuation lines start with ' '; with `fields`, any later
+/// `Description*` field is skipped as well. `None` mirrors the C++
+/// nullptr return when no terminating newline exists.
+fn skip_description(buf: &[u8], pos: usize, fields: bool) -> Option<usize> {
+    let mut p = pos;
+    loop {
+        let nl = buf[p..].iter().position(|&b| b == b'\n').map(|i| p + i)?;
+        p = nl;
+        if p + 1 < buf.len() && buf[p + 1] == b' ' {
+            p += 2;
+            continue;
+        }
+        if fields && p + 12 <= buf.len() && &buf[p..p + 12] == b"\nDescription" {
+            p += 12;
+            continue;
+        }
+        return Some(p + 1);
+    }
+}
+
+/// `skipColonSpaces` — skip whitespace, require ':', skip whitespace;
+/// returns the value start or `None`.
+fn skip_colon_spaces(buf: &[u8], pos: usize) -> Option<usize> {
+    let mut p = pos;
+    while p < buf.len() && is_space(buf[p]) {
+        p += 1;
+    }
+    if p >= buf.len() || buf[p] != b':' {
+        return None;
+    }
+    p += 1;
+    while p < buf.len() && is_space(buf[p]) {
+        p += 1;
+    }
+    Some(p)
+}
+
+/// `DisplayRecordV1` — emit a version's raw stanza with its
+/// `Description` field replaced by the translated description plus a
+/// `Description-md5` line (apt-private/private-show.cc). Returns
+/// `Ok(false)` on the upstream internal-error paths.
+fn display_record_v1(
+    resolver: &mut DepResolver,
+    langs: &[String],
+    ver: u32,
+    vf_pf: u32,
+    buf: &[u8],
+    out: &mut impl std::io::Write,
+) -> std::io::Result<bool> {
+    if buf.len() < 4 {
+        return Ok(false);
+    }
+    let cache = resolver.cache;
+    let desc = translated_description(cache, langs, ver);
+    if desc == 0 {
+        // No description whatsoever: dump the record verbatim.
+        out.write_all(buf)?;
+        let l = buf.len();
+        let crlf = l >= 4 && &buf[l - 4..] == b"\r\n\r\n";
+        let lf = l >= 2 && &buf[l - 2..] == b"\n\n";
+        if !crlf && !lf {
+            out.write_all(b"\n")?;
+        }
+        return Ok(true);
+    }
+
+    // Get a pointer to the start of the Description field ('D' index).
+    let descp = find_desc_field(buf, 0).unwrap_or(buf.len());
+
+    // Write all but Description.
+    out.write_all(&buf[..descp])?;
+
+    // Show the right description.
+    let lang = cache.desc_lang(desc).unwrap_or("");
+    let desctag = if lang.is_empty() {
+        "Description".to_string()
+    } else {
+        format!("Description-{lang}")
+    };
+    out.write_all(desctag.as_bytes())?;
+    out.write_all(b": ")?;
+    if let Some(&(dpf, doff)) = cache.desc_files(desc).first() {
+        if dpf == vf_pf {
+            // The description lives in this very index file: find the
+            // matching Description-* field inside the stanza.
+            let mut start = descp;
+            loop {
+                if buf[start..].starts_with(desctag.as_bytes()) {
+                    if let Some(v) = skip_colon_spaces(buf, start + desctag.len()) {
+                        if let Some(e) = skip_description(buf, v, false) {
+                            out.write_all(&buf[v..e - 1])?;
+                            break;
+                        }
+                    }
+                }
+                match find_desc_field(buf, start) {
+                    Some(p) => start = p,
+                    None => break,
+                }
+            }
+        } else if let Some(dbytes) = resolver.index_bytes(dpf) {
+            // Translation-* index: print that record's LongDesc.
+            if let Some(dsec) = record_section(&dbytes, doff) {
+                let stanza = String::from_utf8_lossy(dsec);
+                out.write_all(record_long_desc(&stanza, langs).as_bytes())?;
+            }
+        }
+    }
+    out.write_all(b"\n")?;
+    out.write_all(b"Description-md5: ")?;
+    out.write_all(cache.desc_md5(desc).unwrap_or("").as_bytes())?;
+    out.write_all(b"\n")?;
+
+    // Find the first field after the description (if there is any).
+    let mut descp = skip_description(buf, descp, true);
+
+    // Write the rest of the buffer, skipping mixed-in Description* fields.
+    while let Some(start) = descp {
+        let (end, next) = match find_desc_field(buf, start) {
+            Some(e) => (e, skip_description(buf, e + "Description".len(), true)),
+            None => {
+                // Last chunk: trim trailing newlines the way apt does.
+                let mut e = buf.len() as isize - 1;
+                let mut endings = 0i64;
+                while e >= 0 && buf[e as usize] == b'\n' {
+                    e -= 1;
+                    if e >= 0 && buf[e as usize] == b'\r' {
+                        e -= 1;
+                    }
+                    endings += 1;
+                }
+                if endings >= 1 {
+                    e += 1;
+                    if e >= 0 && (e as usize) < buf.len() && buf[e as usize] == b'\r' {
+                        e += 1;
+                    }
+                }
+                e += 1;
+                (e.max(0) as usize, None)
+            }
+        };
+        if end > start {
+            out.write_all(&buf[start..end])?;
+        }
+        descp = next;
+    }
+    // Write a final newline after the last field.
+    out.write_all(b"\n")?;
+    Ok(true)
+}
+
+/// `AddIfVolatile` path test — args starting with '/', or exactly
+/// "."/".." or "./"/"../" prefixes, are file specs, not package names.
+fn is_volatile_arg(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.first() == Some(&b'/') {
+        return true;
+    }
+    if b.first() != Some(&b'.') {
+        return false;
+    }
+    match b.get(1).copied() {
+        None => true,
+        Some(b'/') => true,
+        Some(b'.') => matches!(b.get(2).copied(), None | Some(b'/')),
+        _ => false,
+    }
+}
+
+/// `apt-cache show` — `ShowPackage` + `DisplayRecordV1` port.
+fn cmd_show(args: &[String]) -> ExitCode {
+    let o = match parse_pkgcache_opts(args) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let prefs = match load_preferences(&o.prefs) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let cache = match decode_pkgcache(&o.pkgcache, o.arch) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let cfg = config::system_config();
+    let all_versions = cfg.find_b("APT::Cache::AllVersions", true);
+    let show_virtuals = cfg.find_b("APT::Cache::ShowVirtuals", false);
+    let show_ver = cfg.find_i("APT::Cache::Show::Version", 1);
+    let langs = util::get_languages(&cfg, false);
+
+    let mut resolver = DepResolver::new(&cache, &cfg, &prefs);
+    let mut query = DepQuery::default();
+    // AddIfVolatile: path-like arguments are .deb/.dsc file specs,
+    // never package names. Volatile .deb records are not supported,
+    // so every path-like arg takes the upstream "Unsupported file"
+    // error path and is excluded from package resolution.
+    let pos: Vec<&String> = o
+        .pos
+        .iter()
+        .filter(|arg| {
+            if is_volatile_arg(arg) {
+                eprintln!("E: Unsupported file {arg} given on commandline");
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    for arg in &pos {
+        resolver.versions_from_arg(&mut query, arg, all_versions);
+    }
+
+    // CANDIDATE mode would emit an _error->Notice about the records
+    // ALL mode adds — notices are silent in apt-cache, so nothing to
+    // print here.
+
+    if query.vers.is_empty() && query.virtuals.is_empty() {
+        eprintln!("E: No packages found");
+        return ExitCode::from(100);
+    }
+    // verset empty + virtuals non-empty: upstream emits only an
+    // _error->Notice("No packages found"), which is silent by default.
+    if show_virtuals {
+        for pkg in &query.virtuals {
+            println!("Package: {}", pkg_fullname(&cache, *pkg));
+            println!("State: not a real package (virtual)");
+        }
+    }
+
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    for &ver in &query.vers {
+        // LookupParser: first non-NotSource VerFile, else the head VerFile.
+        let vfs = cache.ver_files(ver);
+        let vf = vfs
+            .iter()
+            .copied()
+            .find(|(pf, _)| cache.pf_flags(*pf) & sigmaos_apt_cache::cache::flag::NOT_SOURCE == 0)
+            .or_else(|| vfs.first().copied());
+        let Some((pf, off)) = vf else {
+            continue;
+        };
+        let Some(bytes) = resolver.index_bytes(pf) else {
+            return fail(format!(
+                "cannot read index file {}",
+                cache.pf_file_name(pf).unwrap_or("?")
+            ));
+        };
+        let Some(section) = record_section(&bytes, off) else {
+            return fail("Internal Error, Unable to parse a package record");
+        };
+        if show_ver <= 1 {
+            match display_record_v1(&mut resolver, &langs, ver, pf, section, &mut out) {
+                Ok(true) => {}
+                Ok(false) => return ExitCode::from(100),
+                Err(_) => return fail("failed writing output"),
+            }
+        } else {
+            // DisplayRecordV2 (APT::Cache::Show::Version >= 2) is not
+            // yet ported — it needs the pkgTagSection rewrite engine.
+            return fail("APT::Cache::Show::Version > 1 is not supported");
+        }
+    }
+    if out.flush().is_err() {
+        return fail("failed writing output");
+    }
+    ExitCode::SUCCESS
+}
+
 /// `pkgTagSection::Write(File, NULL, {Remove Status, Remove
 /// Config-Version})` — re-emit a stanza's fields in order, dropping
 /// Status/Config-Version, normalizing "Name: value" spacing exactly
@@ -1140,7 +1458,6 @@ fn cmd_dumpavail(args: &[String]) -> ExitCode {
     entries.sort_unstable();
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
-    use std::io::Write;
     let mut i = 0usize;
     while i < entries.len() {
         let pf = entries[i].0;
@@ -1758,10 +2075,28 @@ impl<'a> DepResolver<'a> {
         None
     }
 
+    /// `VersionContainerInterface::FromPackage` — CANDIDATE inserts the
+    /// candidate version, ALL inserts the whole `VersionList` (head to
+    /// tail); either records the package as virtual when it yields no
+    /// version (`canNotGetVersion`/`canNotFindVersion`).
+    fn insert_versions(&mut self, out: &mut DepQuery, pkg: u32, all: bool) {
+        if all {
+            let vers = self.cache.pkg_versions(pkg);
+            if vers.is_empty() {
+                out.virtuals.insert(pkg);
+            }
+            for v in vers {
+                out.vers.push_back(v);
+            }
+        } else {
+            self.insert_candidate(out, pkg);
+        }
+    }
+
     /// `VersionContainerInterface::FromString` — resolve one
     /// `name[=ver|/rel|=installed|=candidate|=newest]` argument into
-    /// verset/virtuals.
-    fn versions_from_arg(&mut self, out: &mut DepQuery, arg: &str) {
+    /// verset/virtuals. `all` selects the ALL vs CANDIDATE fallback.
+    fn versions_from_arg(&mut self, out: &mut DepQuery, arg: &str, all: bool) {
         let mut pkg = arg.to_string();
         let mut ver = String::new();
         let mut ver_is_rel = false;
@@ -1779,7 +2114,7 @@ impl<'a> DepResolver<'a> {
         pkgs.dedup();
         for p in pkgs {
             if !has_vertag {
-                self.insert_candidate(out, p);
+                self.insert_versions(out, p, all);
                 continue;
             }
             let v = match ver.as_str() {
@@ -2032,7 +2367,6 @@ struct SearchEntry {
 /// names and long descriptions, `name - shortdesc` output in
 /// DescFile-locality order.
 fn cmd_search(args: &[String]) -> ExitCode {
-    use std::io::Write;
     let o = match parse_pkgcache_opts(args) {
         Ok(v) => v,
         Err(code) => return code,
@@ -2254,7 +2588,7 @@ fn cmd_dep_query(args: &[String], reverse: bool) -> ExitCode {
     let mut resolver = DepResolver::new(&cache, &cfg, &prefs);
     let mut query = DepQuery::default();
     for arg in &o.pos {
-        resolver.versions_from_arg(&mut query, arg);
+        resolver.versions_from_arg(&mut query, arg, false);
     }
     if query.vers.is_empty() && query.virtuals.is_empty() {
         eprintln!("E: No packages found");
@@ -2397,8 +2731,52 @@ fn cmd_dep_query(args: &[String], reverse: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Strip `-o`/`--option` arguments and record them as config
+/// overrides (`CommandLine::ArbItem` → `Conf->Set`). Returns the
+/// remaining args, or an exit code on malformed input.
+fn extract_cli_options(args: &[String]) -> Result<Vec<String>, ExitCode> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let (typed, value) = if a == "-o" || a == "--option" {
+            i += 1;
+            if i >= args.len() {
+                eprintln!("E: Option {a} requires an argument.");
+                return Err(ExitCode::from(100));
+            }
+            // Upstream reports argv[I] after consuming the value, so
+            // the error names the value argument itself.
+            (args[i].as_str(), args[i].as_str())
+        } else if let Some(v) = a.strip_prefix("--option=") {
+            (a, v)
+        } else if a.starts_with("-o") && !a.starts_with("--") && a.len() > 2 {
+            (a, &a[2..])
+        } else {
+            out.push(args[i].clone());
+            i += 1;
+            continue;
+        };
+        match value.split_once('=') {
+            Some((name, val)) => config::cli_override(name, val),
+            None => {
+                eprintln!(
+                    "E: Option {typed}: Configuration item specification must have an =<val>."
+                );
+                return Err(ExitCode::from(100));
+            }
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let args = match extract_cli_options(&raw) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
     if args.iter().any(|a| a == "--help" || a == "-h") {
         help();
     }
@@ -2437,23 +2815,31 @@ fn main() -> ExitCode {
                 | "dump"
                 | "dotty"
                 | "dumpavail"
+                | "show"
         )
     }) {
         let cmd = args[cpos].clone();
-        let mut rest = args.clone();
-        rest.remove(cpos);
-        return match cmd.as_str() {
-            "rdepends" => cmd_dep_query(&rest, true),
-            "madison" => cmd_madison(&rest),
-            "policy" => cmd_policy(&rest),
-            "showpkg" => cmd_showpkg(&rest),
-            "unmet" => cmd_unmet(&rest),
-            "pkgnames" => cmd_pkgnames(&rest),
-            "dump" => cmd_dump(&rest),
-            "dotty" => cmd_dotty(&rest),
-            "dumpavail" => cmd_dumpavail(&rest),
-            _ => cmd_dep_query(&rest, false),
-        };
+        // `--lists` keeps its own `show` (record dump) — pkgcache
+        // `show` is the default like real apt.
+        if cmd == "show" && args.iter().any(|a| a == "--lists") {
+            // fall through to the lists-mode loader below
+        } else {
+            let mut rest = args.clone();
+            rest.remove(cpos);
+            return match cmd.as_str() {
+                "rdepends" => cmd_dep_query(&rest, true),
+                "madison" => cmd_madison(&rest),
+                "policy" => cmd_policy(&rest),
+                "showpkg" => cmd_showpkg(&rest),
+                "unmet" => cmd_unmet(&rest),
+                "pkgnames" => cmd_pkgnames(&rest),
+                "dump" => cmd_dump(&rest),
+                "dotty" => cmd_dotty(&rest),
+                "dumpavail" => cmd_dumpavail(&rest),
+                "show" => cmd_show(&rest),
+                _ => cmd_dep_query(&rest, false),
+            };
+        }
     }
     // `apt-cache stats`/`search` read pkgcache.bin (like real apt); the
     // lists-mode record count remains available via `--lists DIR`.
@@ -2582,5 +2968,75 @@ mod tests {
         assert_eq!(record_long_desc(stanza, &langs), "salut");
         let langs_en = vec!["en".to_string()];
         assert_eq!(record_long_desc(stanza, &langs_en), "hello");
+    }
+
+    #[test]
+    fn record_section_includes_trailing_separator_newlines() {
+        // Arrange: GetSection returns through the newline run before
+        // the next record, not trimmed like raw_stanza.
+        let bytes = b"Package: a\nVersion: 1\n\nPackage: b\n";
+        // Act
+        let sec = record_section(bytes, 0).unwrap();
+        // Assert
+        assert_eq!(sec, b"Package: a\nVersion: 1\n\n");
+    }
+
+    #[test]
+    fn record_section_at_offset_of_second_record() {
+        // Arrange
+        let bytes = b"Package: a\n\nPackage: b\nVersion: 2\n\n";
+        // Act
+        let sec = record_section(bytes, 12).unwrap();
+        // Assert
+        assert_eq!(sec, b"Package: b\nVersion: 2\n\n");
+    }
+
+    #[test]
+    fn record_section_unterminated_returns_none() {
+        // Arrange: no blank-line terminator before EOF.
+        let bytes = b"Package: a\nVersion: 1\n";
+        // Act + Assert
+        assert_eq!(record_section(bytes, 0), None);
+    }
+
+    #[test]
+    fn skip_description_skips_continuations_and_desc_fields() {
+        // Arrange: fields=true also skips later Description* fields.
+        let buf = b"Description: short\n long1\n long2\nDescription-md5: abc\nSize: 1\n";
+        // Act
+        let end = skip_description(buf, 12, true).unwrap();
+        // Assert: lands on 'S' of Size
+        assert_eq!(&buf[end..], b"Size: 1\n");
+    }
+
+    #[test]
+    fn skip_description_fields_false_stops_at_next_field() {
+        // Arrange: fields=false stops before Description-md5.
+        let buf = b"Description: short\n long1\nDescription-md5: abc\n";
+        // Act
+        let end = skip_description(buf, 12, false).unwrap();
+        // Assert
+        assert_eq!(&buf[end..], b"Description-md5: abc\n");
+    }
+
+    #[test]
+    fn find_desc_field_matches_prefix_fields() {
+        // Arrange
+        let buf = b"Package: p\nDescription-md5: x\nDescription: d\n";
+        // Act + Assert: first hit is Description-md5's 'D'
+        let i = find_desc_field(buf, 0).unwrap();
+        assert_eq!(&buf[i..i + 11], b"Description");
+        assert_eq!(&buf[i + 11..i + 16], b"-md5:");
+    }
+
+    #[test]
+    fn is_volatile_arg_classifies_paths() {
+        // Arrange + Act + Assert
+        for s in ["/x.deb", ".", "..", "./x", "../x", "/^re/"] {
+            assert!(is_volatile_arg(s), "{s}");
+        }
+        for s in ["bash", ".foo", "..foo", "a/b", ""] {
+            assert!(!is_volatile_arg(s), "{s}");
+        }
     }
 }

@@ -27,10 +27,11 @@ Use this skill whenever modifying `SigmaOS-apt-cache` code, tests, manifests, or
 
 - **Working State:** Implemented — pkgcache-native commands verified **byte-identical to apt-cache 3.2.2** on a fresh `pkgcache.bin`
 - **Maturity:** Implemented
-- **Test Evidence:** 72 cargo tests; live differential parity (zero diff) for `depends`/`rdepends` (incl. 340k-line `lib.*`), `madison`, `policy` (apt_preferences pins + sources.list origins), `showsrc`, `showpkg`, `unmet` (13k-line scan), `pkgnames`, `stats`, `dump` (1.65M lines), `dumpavail` (2M lines), `dotty` (619k-line graph), `search` (82.5k-line full dump, multi-pattern, regex, UTF-8)
-- **Next Milestone:** `show` pkgcache-mode stanza fidelity (`DisplayRecordV1` translated-description surgery), `-o` option support, dep-graph traversal (apt-get-style install simulation)
+- **Test Evidence:** 79 cargo tests; live differential parity (zero diff) for `depends`/`rdepends` (incl. 340k-line `lib.*`), `madison`, `policy` (apt_preferences pins + sources.list origins), `showsrc`, `showpkg`, `unmet` (13k-line scan), `pkgnames`, `stats`, `dump` (1.65M lines), `dumpavail` (2M lines), `dotty` (619k-line graph), `search` (82.5k-line full dump, multi-pattern, regex, UTF-8), `show` (ShowPackage+DisplayRecordV1: translated Description-en surgery, Description-md5, version selectors/globs/tasks/arch, AllVersions/ShowVirtuals via `-o`)
+- **Next Milestone:** `DisplayRecordV2` (`APT::Cache::Show::Version>=2` tagfile rewrite engine), volatile `.deb` record support, dep-graph traversal (apt-get-style install simulation), remaining subcommands (`grep`, `xvcg`, `showauto`, `gencaches`)
 - **CI Workflows:** .github/workflows/ci.yml
 - **Git State:** `main` clean, pushed
+- **`-o`/`--option` support:** live — `Conf->Set`-equivalent overrides applied after config-file parsing; verified byte-identical error paths and config effects (`AllVersions`, `ShowDependencyType`, `AllNames`, `ShowVirtuals`)
 
 ### Differential-parity traps (learned the hard way)
 
