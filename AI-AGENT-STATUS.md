@@ -8,10 +8,10 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-apt-cache
 - **Description:** apt-cache package index: PackageRecord store with search/show queries plus pkgcache.bin decoder, apt Configuration parser, and apt-pkg helper ports.
-- **Implementation:** Rust — 12 source file(s), ~10638 LOC + 3 shell script(s), ~208 LOC
+- **Implementation:** Rust — 12 source file(s), ~12041 LOC + 3 shell script(s), ~208 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 2
-- **Last commit:** feat: search — apt Search() port, byte-identical to apt-cache (2026-12-24)
+- **Last commit:** feat: DisplayRecordV2 — pkgTagSection rewrite engine for show (2026-12-24)
 - **Working tree:** clean
 
 ## Connection status
