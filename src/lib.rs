@@ -12,6 +12,8 @@ use std::fmt;
 pub mod cache;
 /// apt `Configuration` tree + `ReadConfigFile` parser port.
 pub mod config;
+/// `.deb` volatile-record reader (`debDebFile`/`GetContent` port).
+pub mod deb;
 /// Builtin apt configuration operation tables (apt 3.2.2 init ops).
 pub mod defaults;
 /// POSIX ERE engine (regcomp/regexec subset) for pattern selectors.

@@ -395,6 +395,141 @@ impl Preferences {
             best
         }
     }
+
+    /// pkgPolicy::GetPriority for a volatile `.deb` record. Upstream
+    /// merges the file into the cache as one PackageFile (component
+    /// `local-deb`, architecture `""`, no ReleaseFile, `LocalSource`
+    /// flag → base priority 500) carrying a single version, so pin
+    /// evaluation reduces to: first matching version pin (version
+    /// pins only — no source version, release pins see only the
+    /// `local-deb` component) else the file priority after `Package: *`
+    /// file pins.
+    pub fn volatile_priority(&self, name: &str, version: &str, arch: &str, native: &str) -> i32 {
+        let file_prio = self.volatile_file_priority();
+        if let Some(pin) = self
+            .ver_pins
+            .iter()
+            .find(|p| volatile_pin_match(p, name, version, arch, native))
+        {
+            if pin.priority == NEVER_PIN {
+                return NEVER_PIN;
+            }
+            if file_prio != NEVER_PIN {
+                return pin.priority;
+            }
+        }
+        file_prio
+    }
+
+    /// Base 500 for the volatile PackageFile, then `Package: *` file
+    /// pins in order (first match wins unless `never`).
+    fn volatile_file_priority(&self) -> i32 {
+        let mut p = 500i32;
+        let mut fixed = false;
+        for pin in &self.file_pins {
+            if (fixed && pin.priority != NEVER_PIN) || p == NEVER_PIN {
+                continue;
+            }
+            if !volatile_file_match(pin) {
+                continue;
+            }
+            p = pin.priority;
+            fixed = true;
+        }
+        p
+    }
+}
+
+// --- volatile (.deb) matching -------------------------------------------
+
+/// Package selector match for a volatile record — same rules as
+/// `spec_matches_pkg` but keyed on the stanza's Package/Architecture
+/// instead of a cache package.
+fn volatile_spec_match(spec: &PkgSpec, name: &str, arch: &str, native: &str) -> bool {
+    let arch_ok = |a: Option<&str>| -> bool {
+        let Some(a) = a else { return true };
+        if a.eq_ignore_ascii_case("any") {
+            return true;
+        }
+        let want = if a.eq_ignore_ascii_case("native") {
+            native
+        } else {
+            a
+        };
+        arch.eq_ignore_ascii_case(want)
+    };
+    match spec {
+        PkgSpec::All => true,
+        // src: selectors need a source record — volatile debs have none.
+        PkgSpec::Source { .. } => false,
+        PkgSpec::Name { name: n, arch: a } => n == name && arch_ok(a.as_deref()),
+        PkgSpec::Pattern { pat, arch: a } => {
+            (name == pat.trim_matches('/') || fnmatch(pat, name)) && arch_ok(a.as_deref())
+        }
+    }
+}
+
+/// `pkgVersionMatch::FileMatch(PkgFileIterator)` for the volatile
+/// PackageFile: no ReleaseFile, Component `local-deb`, Architecture
+/// `""`, Site empty.
+fn volatile_file_match(pin: &Pin) -> bool {
+    match matcher_for(pin) {
+        Matcher::Release(rm) => volatile_release_match(&rm),
+        // Origin pins need a ReleaseFile site — volatile files have none.
+        _ => false,
+    }
+}
+
+/// Release conditions against the volatile PackageFile (no
+/// ReleaseFile): `a=`/bare specs and `c=` match Component `local-deb`,
+/// `b=` matches the empty architecture, everything else fails.
+fn volatile_release_match(rm: &ReleaseMatch) -> bool {
+    if rm.all {
+        return true;
+    }
+    if rm.ver.is_none()
+        && rm.origin.is_none()
+        && rm.archive.is_none()
+        && rm.codename.is_none()
+        && rm.label.is_none()
+        && rm.simple.is_none()
+        && rm.component.is_none()
+        && rm.arch.is_none()
+    {
+        return false;
+    }
+    if rm.ver.is_some() || rm.origin.is_some() || rm.codename.is_some() || rm.label.is_some() {
+        return false;
+    }
+    for pat in [&rm.archive, &rm.simple, &rm.component]
+        .into_iter()
+        .flatten()
+    {
+        if !expression_matches(pat, Some("local-deb")) {
+            return false;
+        }
+    }
+    if let Some(b) = &rm.arch {
+        if !expression_matches(b, Some("")) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Version-pin match for a volatile record.
+fn volatile_pin_match(pin: &Pin, name: &str, version: &str, arch: &str, native: &str) -> bool {
+    if !volatile_spec_match(&pin.spec, name, arch, native) {
+        return false;
+    }
+    match matcher_for(pin) {
+        Matcher::Version { pat, prefix } => version_string_match(&pat, prefix, Some(version)),
+        Matcher::SourceVersion { .. } => false,
+        Matcher::Release(rm) => volatile_release_match(&rm),
+        // No ReleaseFile → Origin pins cannot match (upstream
+        // FileMatch(PkgFile) `else return false`).
+        Matcher::Origin(_) => false,
+    }
 }
 
 // --- matching -----------------------------------------------------------
@@ -529,6 +664,21 @@ pub fn release_selector_match(cache: &Cache, pf: u32, data: &str) -> bool {
         priority: 0,
     };
     file_match(cache, &pin, pf)
+}
+
+/// `release_selector_match` for a volatile `.deb` PackageFile (no
+/// ReleaseFile, Component `local-deb`, Architecture `""`).
+pub fn release_selector_match_volatile(data: &str) -> bool {
+    let pin = Pin {
+        spec: PkgSpec::All,
+        ty: PinType::Release,
+        data: data.to_string(),
+        priority: 0,
+    };
+    match matcher_for(&pin) {
+        Matcher::Release(rm) => volatile_release_match(&rm),
+        _ => false,
+    }
 }
 
 /// Does the pin's package selector apply to this package?

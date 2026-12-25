@@ -5,13 +5,13 @@
 //! (`/var/lib/apt/lists`, or `--lists DIR` / `$SIGMAOS_APT_LISTS`)
 //! and answers `search`, `show`, and `stats` queries.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use sigmaos_apt_cache::config;
-use sigmaos_apt_cache::util;
+use sigmaos_apt_cache::{deb, util};
 use sigmaos_apt_cache::{load_dir, PackageCache};
 
 const DEFAULT_LISTS: &str = "/var/lib/apt/lists";
@@ -892,26 +892,376 @@ fn skip_colon_spaces(buf: &[u8], pos: usize) -> Option<usize> {
     Some(p)
 }
 
+/// Whether the stanza has a field whose key is exactly `key` (matched
+/// at a line start, `key` followed by optional blanks then ':').
+/// `Description-md5` does not count as `Description`.
+fn stanza_has_field(buf: &[u8], key: &[u8]) -> bool {
+    stanza_field_exists(buf, key)
+}
+
+fn stanza_field_exists(buf: &[u8], key: &[u8]) -> bool {
+    let mut start = 0usize;
+    while start < buf.len() {
+        if buf[start..].starts_with(key) {
+            let mut p = start + key.len();
+            while p < buf.len() && (buf[p] == b' ' || buf[p] == b'\t') {
+                p += 1;
+            }
+            if p < buf.len() && buf[p] == b':' {
+                return true;
+            }
+        }
+        match buf[start..].iter().position(|&b| b == b'\n') {
+            Some(i) => start += i + 1,
+            None => break,
+        }
+    }
+    false
+}
+
+/// First `key: value` field's raw value bytes (unfolded, trailing
+/// whitespace trimmed) or `None`.
+fn stanza_field_value(buf: &[u8], key: &[u8]) -> String {
+    let mut start = 0usize;
+    while start < buf.len() {
+        if buf[start..].starts_with(key) {
+            let mut p = start + key.len();
+            while p < buf.len() && (buf[p] == b' ' || buf[p] == b'\t') {
+                p += 1;
+            }
+            if p < buf.len() && buf[p] == b':' {
+                p += 1;
+                while p < buf.len() && is_space(buf[p]) && buf[p] != b'\n' {
+                    p += 1;
+                }
+                let mut e = p;
+                while e < buf.len() && buf[e] != b'\n' {
+                    e += 1;
+                }
+                while e > p && is_space(buf[e - 1]) {
+                    e -= 1;
+                }
+                return String::from_utf8_lossy(&buf[p..e]).into_owned();
+            }
+        }
+        match buf[start..].iter().position(|&b| b == b'\n') {
+            Some(i) => start += i + 1,
+            None => break,
+        }
+    }
+    String::new()
+}
+
+/// `DisplayRecordV1`'s in-file description extraction: scan the
+/// stanza's `Description*` fields for `desctag` and write its folded
+/// value.
+fn write_infile_description(
+    buf: &[u8],
+    descp: usize,
+    desctag: &str,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    let mut start = descp;
+    loop {
+        if buf[start..].starts_with(desctag.as_bytes()) {
+            if let Some(v) = skip_colon_spaces(buf, start + desctag.len()) {
+                if let Some(e) = skip_description(buf, v, false) {
+                    out.write_all(&buf[v..e - 1])?;
+                    break;
+                }
+            }
+        }
+        match find_desc_field(buf, start) {
+            Some(p) => start = p,
+            None => break,
+        }
+    }
+    Ok(())
+}
+
 /// `DisplayRecordV1` — emit a version's raw stanza with its
 /// `Description` field replaced by the translated description plus a
 /// `Description-md5` line (apt-private/private-show.cc). Returns
 /// `Ok(false)` on the upstream internal-error paths.
+/// A volatile `.deb` record — one version of package `name`/`arch`
+/// sourced from the `.deb` at `deb_path` (its realpath). `stanza` is
+/// the synthesized index record (`deb::deb_record` output).
+struct VolatileRec {
+    stanza: Vec<u8>,
+    name: String,
+    version: String,
+    arch: String,
+    deb_path: String,
+}
+
+/// Volatile packages grouped like pkgCache packages: `(name, arch)`
+/// with `vers` indexing the flat record list in .deb argument order.
+struct VolatilePkg {
+    name: String,
+    arch: String,
+    vers: Vec<u32>,
+}
+
+/// One `show` output item in argument order.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ShowItem {
+    /// A pkgcache version index.
+    Ver(u32),
+    /// Index into the volatile record list.
+    Volatile(u32),
+}
+
+/// A virtual (versionless) package hit for `ShowVirtuals` — a set
+/// like upstream's `helper.virtualPkgs`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VirtItem {
+    Real(u32),
+    /// Index into `VolatileWorld::pkgs`.
+    VolPkg(usize),
+}
+
+/// One volatile index "file" — the `.deb`/`.ddeb` at `abs_path`,
+/// registered under `by_provide[arg]` (the arg string upstream uses
+/// for `FindPkg`). `recs` are indices into `VolatileWorld::recs`
+/// (one per version the file carries — always 1 for `.deb`).
+struct VolatileFile {
+    abs_path: String,
+    recs: Vec<u32>,
+}
+
+/// The volatile half of the in-memory cache `GetAllPackagesAsPseudo` +
+/// `debDebPkgFileIndex` build for `show`: parsed `.deb` records grouped
+/// into `(name, arch)` packages like pkgCache groups.
+struct VolatileWorld {
+    recs: Vec<VolatileRec>,
+    /// `(name, arch)` packages in creation order.
+    pkgs: Vec<VolatilePkg>,
+    /// `(name, arch)` -> index into `pkgs`.
+    by_key: HashMap<(String, String), usize>,
+    /// Volatile files keyed by realpath (upstream `FindInCache`
+    /// dedup); `provide_name` resolves a pseudo-arg to its file.
+    files: Vec<VolatileFile>,
+    /// `provide_name` -> index into `files`.
+    by_provide: HashMap<String, usize>,
+}
+
+impl VolatileWorld {
+    fn new() -> Self {
+        Self {
+            recs: Vec::new(),
+            pkgs: Vec::new(),
+            by_key: HashMap::new(),
+            files: Vec::new(),
+            by_provide: HashMap::new(),
+        }
+    }
+
+    /// `(name, arch)` lookup-or-create, mirroring pkgCache group+pkg
+    /// creation for the volatile package name.
+    fn pkg_for(&mut self, name: &str, arch: &str) -> usize {
+        let key = (name.to_string(), arch.to_string());
+        if let Some(&i) = self.by_key.get(&key) {
+            return i;
+        }
+        let i = self.pkgs.len();
+        self.pkgs.push(VolatilePkg {
+            name: name.to_string(),
+            arch: arch.to_string(),
+            vers: Vec::new(),
+        });
+        self.by_key.insert(key, i);
+        i
+    }
+}
+
+/// `AddVolatileBinaryFile` + `pkgSourceList::AddVolatileFile` for one
+/// existing `.deb`/`.ddeb`: extract the control record and register
+/// it. Returns upstream error lines on failure.
+fn volatile_add_deb(world: &mut VolatileWorld, arg: &str, abs: &str, native: &str) -> Vec<String> {
+    let size = std::fs::metadata(abs).map(|m| m.len()).unwrap_or(0);
+    let rec = match deb::deb_record(abs, size) {
+        deb::DebRecord::Ok(s) => s,
+        deb::DebRecord::Err(lines) => return lines,
+    };
+    // debListParser::UsePackage — the stanza must carry Package and
+    // Version; a missing Architecture falls back to the native arch.
+    let name = stanza_field_value(&rec, b"Package");
+    let version = stanza_field_value(&rec, b"Version");
+    if name.is_empty() || version.is_empty() {
+        return vec!["The package lists or status file could not be parsed or opened.".to_string()];
+    }
+    let arch = {
+        let a = stanza_field_value(&rec, b"Architecture");
+        if a.is_empty() {
+            native.to_string()
+        } else {
+            a
+        }
+    };
+    let rec_idx = world.recs.len() as u32;
+    world.recs.push(VolatileRec {
+        stanza: rec,
+        name: name.clone(),
+        version,
+        arch: arch.clone(),
+        deb_path: abs.to_string(),
+    });
+    let pkg_idx = world.pkg_for(&name, &arch);
+    world.pkgs[pkg_idx].vers.push(rec_idx);
+    let file_idx = world.files.len();
+    world.files.push(VolatileFile {
+        abs_path: abs.to_string(),
+        recs: vec![rec_idx],
+    });
+    world.by_provide.insert(arg.to_string(), file_idx);
+    Vec::new()
+}
+
+/// `GetAllPackagesAsPseudo` + `AddIfVolatile` for `show`: walk the
+/// positional args, registering volatile `.deb`/`.ddeb` files into
+/// `world` (upstream merges them into the cache before resolution).
+/// Returns `true` when an upstream error was already reported (the
+/// caller then fails like the cache-build error path).
+/// Returns `(world, fatal, had_error)`: `fatal` means a volatile
+/// record failed to parse (upstream aborts before resolution);
+/// `had_error` means an `_error->Error` was emitted, which still
+/// forces exit 100 even when packages are shown.
+fn volatile_scan_args(args: &[String], native: &str) -> (VolatileWorld, bool, bool) {
+    let mut world = VolatileWorld::new();
+    let mut fatal = false;
+    let mut had_error = false;
+    for arg in args {
+        if !is_volatile_arg(arg) {
+            continue;
+        }
+        if deb::file_exists(arg) {
+            let ext = deb::fl_extension(arg);
+            if ext != "deb" && ext != "ddeb" && ext != "changes" {
+                eprintln!("E: Unsupported file {arg} given on commandline");
+                had_error = true;
+                continue;
+            }
+            if ext == "changes" {
+                // .changes expansion needs the Files:/Checksums
+                // machinery plus hash verification — not yet ported.
+                eprintln!("E: Unsupported file {arg} given on commandline");
+                had_error = true;
+                continue;
+            }
+            let abs = deb::abs_path(arg).unwrap_or_else(|| arg.clone());
+            if let Some(existing) = world.files.iter().find(|f| f.abs_path == abs) {
+                // FindInCache dedup → "Duplicate sources.list entry"
+                // naming the already-registered (real)path; the arg
+                // still resolves only if its spelling matches a
+                // registered provide name.
+                eprintln!("W: Duplicate sources.list entry {}", existing.abs_path);
+                continue;
+            }
+            let errs = volatile_add_deb(&mut world, arg, &abs, native);
+            if !errs.is_empty() {
+                for e in errs {
+                    eprintln!("E: {e}");
+                }
+                eprintln!("E: The package lists or status file could not be parsed or opened.");
+                fatal = true;
+            }
+            continue;
+        }
+        // Nonexistent path-like arg: `name/release` split at the last
+        // '/'. Upstream still calls AddVolatileFile on the head: a
+        // missing `.deb`/`.ddeb`/`.changes` yields no files and is
+        // silently dropped (Add returns true), while a present head is
+        // registered with `release` selecting the candidate release.
+        let found = arg.rfind('/');
+        let first = arg.find('/');
+        let mut done = false;
+        if found != first {
+            if let Some(pos) = found {
+                let head = &arg[..pos];
+                let ext = deb::fl_extension(head);
+                if ext == "deb" || ext == "ddeb" || ext == "changes" {
+                    if deb::file_exists(head) {
+                        if ext == "changes" {
+                            // .changes expansion needs the Files:/
+                            // Checksums machinery — not yet ported.
+                            eprintln!("E: Unsupported file {arg} given on commandline");
+                            had_error = true;
+                        } else {
+                            let abs = deb::abs_path(head).unwrap_or_else(|| head.to_string());
+                            if !world.files.iter().any(|f| f.abs_path == abs) {
+                                let errs = volatile_add_deb(&mut world, head, &abs, native);
+                                let failed_add = !errs.is_empty();
+                                for e in errs {
+                                    eprintln!("E: {e}");
+                                }
+                                if failed_add {
+                                    eprintln!("E: The package lists or status file could not be parsed or opened.");
+                                    fatal = true;
+                                } else if let Some(&fi) = world.by_provide.get(head) {
+                                    // FindPkg resolves the full
+                                    // `file/release` spelling through
+                                    // the same provide.
+                                    world.by_provide.insert(arg.clone(), fi);
+                                }
+                            }
+                        }
+                    }
+                    // Missing head: silently dropped upstream.
+                    done = true;
+                }
+            }
+        }
+        if !done {
+            eprintln!("E: Unsupported file {arg} given on commandline");
+            had_error = true;
+        }
+    }
+    (world, fatal, had_error)
+}
+
 fn display_record_v1(
     resolver: &mut DepResolver,
     langs: &[String],
     ver: u32,
     vf_pf: u32,
     buf: &[u8],
+    volatile: Option<&VolatileRec>,
     out: &mut impl std::io::Write,
 ) -> std::io::Result<bool> {
     if buf.len() < 4 {
         return Ok(false);
     }
     let cache = resolver.cache;
-    let desc = translated_description(cache, langs, ver);
-    if desc == 0 {
+    // Volatile records carry their description in the stanza itself
+    // (desc file == the record); upstream creates the Desc record only
+    // when a `Description` field exists, else dumps the record verbatim.
+    enum V1Desc {
+        None,
+        Cache(u32),
+        Volatile,
+    }
+    let v1desc = if volatile.is_some() {
+        if stanza_has_field(buf, b"Description") {
+            V1Desc::Volatile
+        } else {
+            V1Desc::None
+        }
+    } else {
+        match translated_description(cache, langs, ver) {
+            0 => V1Desc::None,
+            d => V1Desc::Cache(d),
+        }
+    };
+    if matches!(v1desc, V1Desc::None) {
         // No description whatsoever: dump the record verbatim.
         out.write_all(buf)?;
+        if volatile.is_some() {
+            // Volatile stanzas end in a single '\n'; upstream's
+            // section view still terminates the record, yielding one
+            // more blank line than the generic rule below.
+            out.write_all(b"\n\n")?;
+            return Ok(true);
+        }
         let l = buf.len();
         let crlf = l >= 4 && &buf[l - 4..] == b"\r\n\r\n";
         let lf = l >= 2 && &buf[l - 2..] == b"\n\n";
@@ -928,7 +1278,16 @@ fn display_record_v1(
     out.write_all(&buf[..descp])?;
 
     // Show the right description.
-    let lang = cache.desc_lang(desc).unwrap_or("");
+    let (lang, md5) = match v1desc {
+        V1Desc::Cache(d) => (
+            cache.desc_lang(d).unwrap_or("").to_string(),
+            cache.desc_md5(d).unwrap_or("").to_string(),
+        ),
+        // The volatile Desc record's language is "" and its md5 is the
+        // stanza's own `Description-md5` field (usually empty).
+        V1Desc::Volatile => (String::new(), stanza_field_value(buf, b"Description-md5")),
+        V1Desc::None => unreachable!(),
+    };
     let desctag = if lang.is_empty() {
         "Description".to_string()
     } else {
@@ -936,36 +1295,37 @@ fn display_record_v1(
     };
     out.write_all(desctag.as_bytes())?;
     out.write_all(b": ")?;
-    if let Some(&(dpf, doff)) = cache.desc_files(desc).first() {
-        if dpf == vf_pf {
-            // The description lives in this very index file: find the
-            // matching Description-* field inside the stanza.
-            let mut start = descp;
-            loop {
-                if buf[start..].starts_with(desctag.as_bytes()) {
-                    if let Some(v) = skip_colon_spaces(buf, start + desctag.len()) {
-                        if let Some(e) = skip_description(buf, v, false) {
-                            out.write_all(&buf[v..e - 1])?;
-                            break;
-                        }
+    match v1desc {
+        V1Desc::Volatile => {
+            // The description lives in this very record: find the
+            // matching Description field inside the stanza.
+            write_infile_description(buf, descp, &desctag, out)?;
+        }
+        V1Desc::Cache(_) => {
+            let d = match v1desc {
+                V1Desc::Cache(d) => d,
+                _ => unreachable!(),
+            };
+            if let Some(&(dpf, doff)) = cache.desc_files(d).first() {
+                if dpf == vf_pf {
+                    // The description lives in this very index file:
+                    // find the matching Description-* field inside the
+                    // stanza.
+                    write_infile_description(buf, descp, &desctag, out)?;
+                } else if let Some(dbytes) = resolver.index_bytes(dpf) {
+                    // Translation-* index: print that record's LongDesc.
+                    if let Some(dsec) = record_section(&dbytes, doff) {
+                        let stanza = String::from_utf8_lossy(dsec);
+                        out.write_all(record_long_desc(&stanza, langs).as_bytes())?;
                     }
                 }
-                match find_desc_field(buf, start) {
-                    Some(p) => start = p,
-                    None => break,
-                }
-            }
-        } else if let Some(dbytes) = resolver.index_bytes(dpf) {
-            // Translation-* index: print that record's LongDesc.
-            if let Some(dsec) = record_section(&dbytes, doff) {
-                let stanza = String::from_utf8_lossy(dsec);
-                out.write_all(record_long_desc(&stanza, langs).as_bytes())?;
             }
         }
+        V1Desc::None => unreachable!(),
     }
     out.write_all(b"\n")?;
     out.write_all(b"Description-md5: ")?;
-    out.write_all(cache.desc_md5(desc).unwrap_or("").as_bytes())?;
+    out.write_all(md5.as_bytes())?;
     out.write_all(b"\n")?;
 
     // Find the first field after the description (if there is any).
@@ -1696,7 +2056,10 @@ fn index_describe(
 }
 
 /// `DisplayRecordV2` — `pkgTagSection::Write` rewrite of the stanza
-/// plus the translated `Description:` trailer.
+/// plus the translated `Description:` trailer. `volatile` selects the
+/// `.deb` record path (synthetic VerFile: component `local-deb`, no
+/// release, `APT-Sources` = the .deb path); `apt_candidate` is the
+/// `Policy->GetCandidateVer` result precomputed by the caller.
 #[allow(clippy::too_many_arguments)]
 fn display_record_v2(
     resolver: &mut DepResolver,
@@ -1708,21 +2071,40 @@ fn display_record_v2(
     ver: u32,
     vf_pf: u32,
     buf: &[u8],
+    volatile: Option<&VolatileRec>,
+    apt_candidate: bool,
     out: &mut impl Write,
 ) -> std::io::Result<bool> {
     let cache = resolver.cache;
-    let pkg = cache.ver_parent_pkg(ver);
     let show_full = cfg.find_b("APT::Cache::ShowFull", false);
     let cx = show_color(cfg);
 
-    // Index->Describe(true) for APT-Sources.
-    let Some(source_index_file) = index_describe(cfg, cache, origins, vf_pf) else {
-        eprintln!(
-            "E: Can not find indexfile for Package {} ({})",
-            cache.pkg_name(pkg).unwrap_or("?"),
-            cache.ver_str(ver).unwrap_or("")
-        );
-        return Ok(false);
+    // Volatile stanzas end in a single '\n'; upstream's section view
+    // still sees a record terminator, so append one for the tag scan.
+    let owned_buf;
+    let buf = if volatile.is_some() {
+        owned_buf = [buf, b"\n"].concat();
+        owned_buf.as_slice()
+    } else {
+        buf
+    };
+
+    // Index->Describe(true) for APT-Sources — volatile files describe
+    // as their own (real) path.
+    let source_index_file = match volatile {
+        Some(rec) => rec.deb_path.clone(),
+        None => {
+            let pkg = cache.ver_parent_pkg(ver);
+            let Some(d) = index_describe(cfg, cache, origins, vf_pf) else {
+                eprintln!(
+                    "E: Can not find indexfile for Package {} ({})",
+                    cache.pkg_name(pkg).unwrap_or("?"),
+                    cache.ver_str(ver).unwrap_or("")
+                );
+                return Ok(false);
+            };
+            d
+        }
     };
 
     let Some((entries, _sentinel)) = parse_tag_section(buf) else {
@@ -1746,8 +2128,13 @@ fn display_record_v2(
             "unknown".to_string()
         }
     };
-    let manual_installed = if cache.pkg_cur_ver(pkg) == ver {
-        Some(if auto.contains(&pkg) { "no" } else { "yes" })
+    let manual_installed = if volatile.is_none() {
+        let pkg = cache.ver_parent_pkg(ver);
+        if cache.pkg_cur_ver(pkg) == ver {
+            Some(if auto.contains(&pkg) { "no" } else { "yes" })
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -1764,7 +2151,17 @@ fn display_record_v2(
     rw.push(RwTag::remove("Architecture"));
     rw.push(RwTag::remove("Description"));
     rw.push(RwTag::remove("Description-md5"));
-    let pkg_name = color_wrap(&cx, &cx.package, pkg_fullname(cache, pkg).as_bytes());
+    let pkg_full = match volatile {
+        Some(rec) => {
+            if rec.arch == "all" || rec.arch == "any" || rec.arch == cache.native_arch() {
+                rec.name.clone()
+            } else {
+                format!("{}:{}", rec.name, rec.arch)
+            }
+        }
+        None => pkg_fullname(cache, cache.ver_parent_pkg(ver)),
+    };
+    let pkg_name = color_wrap(&cx, &cx.package, pkg_full.as_bytes());
     rw.push(RwTag::rewrite(
         "Package",
         &String::from_utf8_lossy(&pkg_name),
@@ -1777,34 +2174,58 @@ fn display_record_v2(
     }
     rw.push(RwTag::rewrite("APT-Sources", &source_index_file));
     if show_full {
-        rw.push(RwTag::rewrite(
-            "APT-Pin",
-            &prefs.version_priority(cache, ver).to_string(),
-        ));
-        if get_candidate_ver(cache, prefs, pkg) == ver {
+        let pin = match volatile {
+            Some(rec) => {
+                prefs.volatile_priority(&rec.name, &rec.version, &rec.arch, cache.native_arch())
+            }
+            None => prefs.version_priority(cache, ver),
+        };
+        rw.push(RwTag::rewrite("APT-Pin", &pin.to_string()));
+        if apt_candidate {
             rw.push(RwTag::rewrite("APT-Candidate", "yes"));
         }
-        let rel = pf_relstr(cache, vf_pf);
-        if cache.pf_flags(vf_pf) & sigmaos_apt_cache::cache::flag::NOT_SOURCE == 0
-            && !rel.is_empty()
-        {
+        let rel = match volatile {
+            // PkgFileIterator::RelStr with no ReleaseFile: component
+            // `local-deb`, empty architecture → "a=local-deb".
+            Some(_) => "a=local-deb".to_string(),
+            None => {
+                let r = pf_relstr(cache, vf_pf);
+                if cache.pf_flags(vf_pf) & sigmaos_apt_cache::cache::flag::NOT_SOURCE != 0 {
+                    String::new()
+                } else {
+                    r
+                }
+            }
+        };
+        if !rel.is_empty() {
             rw.push(RwTag::rewrite("APT-Release", &rel));
         }
     }
 
     tags_write(out, &entries, buf, &rw, &cx)?;
 
-    // Translated description trailer.
-    let desc = translated_description(cache, langs, ver);
-    if desc != 0 {
-        if let Some(&(dpf, doff)) = cache.desc_files(desc).first() {
-            if let Some(dbytes) = resolver.index_bytes(dpf) {
-                if let Some(dsec) = record_section(&dbytes, doff) {
-                    let stanza = String::from_utf8_lossy(dsec);
-                    let long = record_long_desc(&stanza, langs);
-                    let head = color_wrap(&cx, &cx.field, b"Description: ");
-                    out.write_all(&head)?;
-                    out.write_all(long.as_bytes())?;
+    // Description trailer — volatile records carry their description
+    // in the stanza itself (desc file == the record).
+    if volatile.is_some() {
+        if stanza_has_field(buf, b"Description") {
+            let stanza = String::from_utf8_lossy(buf);
+            let long = record_long_desc(&stanza, langs);
+            let head = color_wrap(&cx, &cx.field, b"Description: ");
+            out.write_all(&head)?;
+            out.write_all(long.as_bytes())?;
+        }
+    } else {
+        let desc = translated_description(cache, langs, ver);
+        if desc != 0 {
+            if let Some(&(dpf, doff)) = cache.desc_files(desc).first() {
+                if let Some(dbytes) = resolver.index_bytes(dpf) {
+                    if let Some(dsec) = record_section(&dbytes, doff) {
+                        let stanza = String::from_utf8_lossy(dsec);
+                        let long = record_long_desc(&stanza, langs);
+                        let head = color_wrap(&cx, &cx.field, b"Description: ");
+                        out.write_all(&head)?;
+                        out.write_all(long.as_bytes())?;
+                    }
                 }
             }
         }
@@ -1863,93 +2284,217 @@ fn cmd_show(args: &[String]) -> ExitCode {
     };
 
     let mut resolver = DepResolver::new(&cache, &cfg, &prefs);
-    let mut query = DepQuery::default();
-    // AddIfVolatile: path-like arguments are .deb/.dsc file specs,
-    // never package names. Volatile .deb records are not supported,
-    // so every path-like arg takes the upstream "Unsupported file"
-    // error path and is excluded from package resolution.
-    let pos: Vec<&String> = o
-        .pos
-        .iter()
-        .filter(|arg| {
-            if is_volatile_arg(arg) {
-                eprintln!("E: Unsupported file {arg} given on commandline");
-                false
-            } else {
-                true
-            }
-        })
-        .collect();
-    for arg in &pos {
-        resolver.versions_from_arg(&mut query, arg, all_versions);
+    // GetAllPackagesAsPseudo + AddIfVolatile: path-like args are
+    // registered as volatile index files up front (upstream merges
+    // them into the cache before name resolution).
+    let native = cache.native_arch().to_string();
+    let (world, vol_fatal, vol_error) = volatile_scan_args(&o.pos, &native);
+    if vol_fatal {
+        return ExitCode::from(100);
+    }
+    // Upstream `BuildDepCache`→`BuildPolicy` fails on any pending
+    // `_error->Error`. Depcache is needed for CANDIDATE selection
+    // always, and for the volatile `.deb` branch in ALL mode — so an
+    // earlier "Unsupported file" error makes ShowPackage bail before
+    // printing anything (exit 100, no records) in those cases.
+    if vol_error && (!all_versions || !world.files.is_empty()) {
+        return ExitCode::from(100);
     }
 
-    // CANDIDATE mode would emit an _error->Notice about the records
-    // ALL mode adds — notices are silent in apt-cache, so nothing to
-    // print here.
+    let mut items: Vec<ShowItem> = Vec::new();
+    let mut virt: Vec<VirtItem> = Vec::new();
+    // Depcache candidate overrides (SetCandidateVersion) keyed by
+    // (package name, arch), accumulated in argument order.
+    let mut cand: HashMap<(String, String), u32> = HashMap::new();
+    for arg in &o.pos {
+        if is_volatile_arg(arg) {
+            // ShowPackage volatile branch: FindPkg(arg) resolves the
+            // self-provide; each providing version becomes the
+            // package's candidate and joins the verset.
+            if let Some(&fi) = world.by_provide.get(arg.as_str()) {
+                let recs = world.files[fi].recs.clone();
+                for ri in recs {
+                    let rec = &world.recs[ri as usize];
+                    cand.insert((rec.name.clone(), rec.arch.clone()), ri);
+                    items.push(ShowItem::Volatile(ri));
+                }
+            }
+            continue;
+        }
+        resolver.versions_from_arg_show(
+            &mut items,
+            &mut virt,
+            arg,
+            all_versions,
+            &world,
+            &mut cand,
+        );
+    }
 
-    if query.vers.is_empty() && query.virtuals.is_empty() {
+    if items.is_empty() && virt.is_empty() {
         eprintln!("E: No packages found");
         return ExitCode::from(100);
     }
     // verset empty + virtuals non-empty: upstream emits only an
     // _error->Notice("No packages found"), which is silent by default.
-    if show_virtuals {
-        for pkg in &query.virtuals {
-            println!("Package: {}", pkg_fullname(&cache, *pkg));
-            println!("State: not a real package (virtual)");
+    // (Virtuals print after the version records — see below.)
+
+    // Real package index for each (name, arch) key, for candidate
+    // checks on volatile items.
+    let real_for_key = |name: &str, arch: &str| -> Option<u32> {
+        let grp = cache.find_grp(name);
+        if grp == 0 {
+            return None;
         }
-    }
+        let p = cache.grp_find_pkg(grp, arch);
+        (p != 0).then_some(p)
+    };
+    let entity_of = |item: ShowItem| -> (Option<u32>, Option<usize>, (String, String)) {
+        match item {
+            ShowItem::Ver(v) => {
+                let p = cache.ver_parent_pkg(v);
+                let name = cache.grp_name(cache.pkg_group(p)).unwrap_or("").to_string();
+                let arch = cache.pkg_arch(p).unwrap_or("").to_string();
+                let vp = world.by_key.get(&(name.clone(), arch.clone())).copied();
+                (Some(p), vp, (name, arch))
+            }
+            ShowItem::Volatile(i) => {
+                let rec = &world.recs[i as usize];
+                let key = (rec.name.clone(), rec.arch.clone());
+                let rp = real_for_key(&rec.name, &rec.arch);
+                let vp = world.by_key.get(&key).copied();
+                (rp, vp, key)
+            }
+        }
+    };
 
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
-    for &ver in &query.vers {
-        // LookupParser: first non-NotSource VerFile, else the head VerFile.
-        let vfs = cache.ver_files(ver);
-        let vf = vfs
-            .iter()
-            .copied()
-            .find(|(pf, _)| cache.pf_flags(*pf) & sigmaos_apt_cache::cache::flag::NOT_SOURCE == 0)
-            .or_else(|| vfs.first().copied());
-        let Some((pf, off)) = vf else {
-            continue;
-        };
-        let Some(bytes) = resolver.index_bytes(pf) else {
-            return fail(format!(
-                "cannot read index file {}",
-                cache.pf_file_name(pf).unwrap_or("?")
-            ));
-        };
-        let Some(section) = record_section(&bytes, off) else {
-            return fail("Internal Error, Unable to parse a package record");
-        };
-        if show_ver <= 1 {
-            match display_record_v1(&mut resolver, &langs, ver, pf, section, &mut out) {
-                Ok(true) => {}
-                Ok(false) => return ExitCode::from(100),
-                Err(_) => return fail("failed writing output"),
+    for &item in &items {
+        match item {
+            ShowItem::Ver(ver) => {
+                // LookupParser: first non-NotSource VerFile, else the
+                // head VerFile.
+                let vfs = cache.ver_files(ver);
+                let vf = vfs
+                    .iter()
+                    .copied()
+                    .find(|(pf, _)| {
+                        cache.pf_flags(*pf) & sigmaos_apt_cache::cache::flag::NOT_SOURCE == 0
+                    })
+                    .or_else(|| vfs.first().copied());
+                let Some((pf, off)) = vf else {
+                    continue;
+                };
+                let Some(bytes) = resolver.index_bytes(pf) else {
+                    return fail(format!(
+                        "cannot read index file {}",
+                        cache.pf_file_name(pf).unwrap_or("?")
+                    ));
+                };
+                let Some(section) = record_section(&bytes, off) else {
+                    return fail("Internal Error, Unable to parse a package record");
+                };
+                let (rp, vp, key) = entity_of(item);
+                let apt_cand =
+                    resolver.policy_candidate_merged(rp, vp, &world).as_ref() == Some(&item);
+                let _ = key;
+                if show_ver <= 1 {
+                    match display_record_v1(&mut resolver, &langs, ver, pf, section, None, &mut out)
+                    {
+                        Ok(true) => {}
+                        Ok(false) => return ExitCode::from(100),
+                        Err(_) => return fail("failed writing output"),
+                    }
+                } else {
+                    match display_record_v2(
+                        &mut resolver,
+                        &cfg,
+                        &prefs,
+                        &origins,
+                        &auto,
+                        &langs,
+                        ver,
+                        pf,
+                        section,
+                        None,
+                        apt_cand,
+                        &mut out,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => return ExitCode::from(100),
+                        Err(_) => return fail("failed writing output"),
+                    }
+                }
             }
-        } else {
-            match display_record_v2(
-                &mut resolver,
-                &cfg,
-                &prefs,
-                &origins,
-                &auto,
-                &langs,
-                ver,
-                pf,
-                section,
-                &mut out,
-            ) {
-                Ok(true) => {}
-                Ok(false) => return ExitCode::from(100),
-                Err(_) => return fail("failed writing output"),
+            ShowItem::Volatile(ri) => {
+                let rec = &world.recs[ri as usize];
+                let (rp, vp, _key) = entity_of(item);
+                let apt_cand =
+                    resolver.policy_candidate_merged(rp, vp, &world).as_ref() == Some(&item);
+                if show_ver <= 1 {
+                    match display_record_v1(
+                        &mut resolver,
+                        &langs,
+                        0,
+                        0,
+                        &rec.stanza,
+                        Some(rec),
+                        &mut out,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => return ExitCode::from(100),
+                        Err(_) => return fail("failed writing output"),
+                    }
+                } else {
+                    match display_record_v2(
+                        &mut resolver,
+                        &cfg,
+                        &prefs,
+                        &origins,
+                        &auto,
+                        &langs,
+                        0,
+                        0,
+                        &rec.stanza,
+                        Some(rec),
+                        apt_cand,
+                        &mut out,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => return ExitCode::from(100),
+                        Err(_) => return fail("failed writing output"),
+                    }
+                }
             }
+        }
+    }
+    // ShowVirtuals — upstream prints these after all version records.
+    if show_virtuals {
+        for v in &virt {
+            match v {
+                VirtItem::Real(p) => {
+                    let _ = writeln!(out, "Package: {}", pkg_fullname(&cache, *p));
+                }
+                VirtItem::VolPkg(i) => {
+                    let p = &world.pkgs[*i];
+                    if p.arch == "all" || p.arch == "any" || p.arch == cache.native_arch() {
+                        let _ = writeln!(out, "Package: {}", p.name);
+                    } else {
+                        let _ = writeln!(out, "Package: {}:{}", p.name, p.arch);
+                    }
+                }
+            }
+            let _ = writeln!(out, "State: not a real package (virtual)");
         }
     }
     if out.flush().is_err() {
         return fail("failed writing output");
+    }
+    // `_error->Error` was emitted (e.g. "Unsupported file") — upstream
+    // still shows the resolved packages but exits 100.
+    if vol_error {
+        return ExitCode::from(100);
     }
     ExitCode::SUCCESS
 }
@@ -3026,33 +3571,45 @@ impl<'a> DepResolver<'a> {
     /// in PATTERN → PACKAGENAME → TASK → FNMATCH → REGEX order.
     /// PATTERN (`?`/`~` DSL) is not implemented and reports no match.
     fn packages_from_string(&mut self, s: &str) -> Vec<u32> {
-        // PACKAGENAME
-        let pkgs = pkgs_from_pkgname(self.cache, self.cfg, s);
-        if !pkgs.is_empty() {
-            return pkgs;
-        }
-        // TASK: optional :arch suffix, then a trailing '^'.
-        let mut task = s.to_string();
-        let mut arch = "native".to_string();
-        if let Some(pos) = task.rfind(':') {
-            arch = task[pos + 1..].to_string();
-            task.truncate(pos);
-        }
-        if !task.is_empty() && task.ends_with('^') {
-            task.pop();
-            let found = self.packages_from_task(&task, &arch);
-            if !found.is_empty() {
-                return found;
+        for stage in 1..=4u8 {
+            let v = self.packages_from_string_stage(s, stage);
+            if !v.is_empty() {
+                return v;
             }
         }
-        // FNMATCH then REGEX.
-        if let Some(v) = self.packages_from_glob(s, ".?*[]!", false) {
-            return v;
-        }
-        if let Some(v) = self.packages_from_glob(s, ".?+*|[^$", true) {
-            return v;
-        }
         Vec::new()
+    }
+
+    /// One `PackageFromString` selector stage: 1=PACKAGENAME,
+    /// 2=TASK, 3=FNMATCH, 4=REGEX.
+    fn packages_from_string_stage(&mut self, s: &str, stage: u8) -> Vec<u32> {
+        match stage {
+            // PACKAGENAME
+            1 => pkgs_from_pkgname(self.cache, self.cfg, s),
+            // TASK: optional :arch suffix, then a trailing '^'.
+            2 => {
+                let mut task = s.to_string();
+                let mut arch = "native".to_string();
+                if let Some(pos) = task.rfind(':') {
+                    arch = task[pos + 1..].to_string();
+                    task.truncate(pos);
+                }
+                if !task.is_empty() && task.ends_with('^') {
+                    task.pop();
+                    self.packages_from_task(&task, &arch)
+                } else {
+                    Vec::new()
+                }
+            }
+            // FNMATCH then REGEX.
+            3 => self
+                .packages_from_glob(s, ".?*[]!", false)
+                .unwrap_or_default(),
+            4 => self
+                .packages_from_glob(s, ".?+*|[^$", true)
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
     }
 
     /// `pkgVersionMatch::MatchVer` — case-insensitive prefix/equality.
@@ -3185,6 +3742,449 @@ impl<'a> DepResolver<'a> {
                 }
             }
         }
+    }
+
+    // ---- volatile (.deb) aware resolution for `show` ----
+
+    /// `pkgVersionMatch`-equivalent check for one merged item.
+    fn show_item_matches(
+        &self,
+        item: ShowItem,
+        vols: &VolatileWorld,
+        data: &str,
+        is_rel: bool,
+    ) -> bool {
+        match item {
+            ShowItem::Ver(v) => {
+                if !is_rel {
+                    let (pat, prefix) = match data.strip_suffix('*') {
+                        Some(p) => (p, true),
+                        None => (data, false),
+                    };
+                    let vs = self.cache.ver_str(v).unwrap_or("");
+                    self.match_ver(Some(vs), pat, prefix) || self.expr_matches(pat, Some(vs))
+                } else {
+                    self.cache.ver_files(v).iter().any(|&(pf, _)| {
+                        sigmaos_apt_cache::preferences::release_selector_match(self.cache, pf, data)
+                    })
+                }
+            }
+            ShowItem::Volatile(i) => {
+                let rec = &vols.recs[i as usize];
+                if !is_rel {
+                    let (pat, prefix) = match data.strip_suffix('*') {
+                        Some(p) => (p, true),
+                        None => (data, false),
+                    };
+                    self.match_ver(Some(&rec.version), pat, prefix)
+                        || self.expr_matches(pat, Some(&rec.version))
+                } else {
+                    sigmaos_apt_cache::preferences::release_selector_match_volatile(data)
+                }
+            }
+        }
+    }
+
+    /// Merged `VersionList` for one `(real pkg, volatile pkg)` entity —
+    /// real versions then volatile records, stable-sorted descending
+    /// by Debian version (real entries win exact ties, matching the
+    /// cache's index order).
+    fn merged_versions(
+        &self,
+        real: Option<u32>,
+        vol: Option<usize>,
+        vols: &VolatileWorld,
+    ) -> Vec<ShowItem> {
+        let mut items: Vec<ShowItem> = Vec::new();
+        if let Some(p) = real {
+            items.extend(self.cache.pkg_versions(p).into_iter().map(ShowItem::Ver));
+        }
+        if let Some(i) = vol {
+            let mut vs: Vec<u32> = vols.pkgs[i].vers.clone();
+            vs.sort_by(|&a, &b| {
+                sigmaos_apt_cache::debian_version_cmp(
+                    &vols.recs[b as usize].version,
+                    &vols.recs[a as usize].version,
+                )
+                .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            items.extend(vs.into_iter().map(ShowItem::Volatile));
+        }
+        items.sort_by(|a, b| {
+            let (va, vb) = (
+                self.show_item_version(*a, vols),
+                self.show_item_version(*b, vols),
+            );
+            sigmaos_apt_cache::debian_version_cmp(&vb, &va).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        items
+    }
+
+    fn show_item_version(&self, item: ShowItem, vols: &VolatileWorld) -> String {
+        match item {
+            ShowItem::Ver(v) => self.cache.ver_str(v).unwrap_or("").to_string(),
+            ShowItem::Volatile(i) => vols.recs[i as usize].version.clone(),
+        }
+    }
+
+    /// `pkgPolicy::GetCandidateVer` over the merged version list:
+    /// first version (in descending order) with strictly-maximal pin
+    /// priority, with the installed-version downgrade guard. Ignores
+    /// depcache candidate overrides (`SetCandidateVersion`).
+    fn policy_candidate_merged(
+        &self,
+        real: Option<u32>,
+        vol: Option<usize>,
+        vols: &VolatileWorld,
+    ) -> Option<ShowItem> {
+        let native = self.cache.native_arch().to_string();
+        let cur = real.map(|p| self.cache.pkg_cur_ver(p)).unwrap_or(0);
+        let cur_str = if cur != 0 {
+            self.cache
+                .ver_str(cur)
+                .map(|s| s.to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut best: Option<ShowItem> = None;
+        let mut best_prio = -1i32;
+        for item in self.merged_versions(real, vol, vols) {
+            let (prio, vs) = match item {
+                ShowItem::Ver(v) => (
+                    self.prefs.version_priority(self.cache, v),
+                    self.cache.ver_str(v).unwrap_or("").to_string(),
+                ),
+                ShowItem::Volatile(i) => {
+                    let r = &vols.recs[i as usize];
+                    (
+                        self.prefs
+                            .volatile_priority(&r.name, &r.version, &r.arch, &native),
+                        r.version.clone(),
+                    )
+                }
+            };
+            if prio == 0 || prio <= best_prio {
+                continue;
+            }
+            if cur != 0 && prio < 1000 {
+                let older = matches!(
+                    sigmaos_apt_cache::debian_version_cmp(&vs, &cur_str),
+                    Some(std::cmp::Ordering::Less)
+                );
+                if older {
+                    continue;
+                }
+            }
+            best_prio = prio;
+            best = Some(item);
+        }
+        best
+    }
+
+    /// Depcache candidate for verset selection: the
+    /// `SetCandidateVersion` override when present, else the policy
+    /// candidate over the merged list.
+    fn merged_candidate(
+        &self,
+        real: Option<u32>,
+        vol: Option<usize>,
+        vols: &VolatileWorld,
+        key: &(String, String),
+        cand: &HashMap<(String, String), u32>,
+    ) -> Option<ShowItem> {
+        if let Some(&ri) = cand.get(key) {
+            return Some(ShowItem::Volatile(ri));
+        }
+        self.policy_candidate_merged(real, vol, vols)
+    }
+
+    /// `versions_from_arg` for `show` — volatile-aware variant emitting
+    /// `ShowItem`s. `cand` carries the depcache candidate overrides
+    /// (`SetCandidateVersion`) accumulated in argument order.
+    fn versions_from_arg_show(
+        &mut self,
+        out: &mut Vec<ShowItem>,
+        virt: &mut Vec<VirtItem>,
+        arg: &str,
+        all: bool,
+        vols: &VolatileWorld,
+        cand: &mut HashMap<(String, String), u32>,
+    ) {
+        let mut pkg = arg.to_string();
+        let mut ver = String::new();
+        let mut ver_is_rel = false;
+        let mut has_vertag = false;
+        if let Some(pos) = pkg.rfind(['/', '=']) {
+            ver = pkg[pos + 1..].to_string();
+            ver_is_rel = pkg.as_bytes()[pos] == b'/';
+            pkg.truncate(pos);
+            has_vertag = true;
+        }
+        // PackageFromString stages over real+volatile packages.
+        let mut real: Vec<u32> = Vec::new();
+        let mut vol: Vec<usize> = Vec::new();
+        for stage in 1..=4u8 {
+            real = self.packages_from_string_stage(&pkg, stage);
+            vol = volatile_packages_from_string_stage(vols, self.cache, self.cfg, &pkg, stage);
+            real.sort_unstable();
+            real.dedup();
+            vol.sort_unstable();
+            vol.dedup();
+            if !real.is_empty() || !vol.is_empty() {
+                break;
+            }
+        }
+        // Entities: real packages (index order) claim the volatile
+        // package sharing their (name, arch); remaining volatile
+        // packages follow in creation order (their cache indices are
+        // all higher than any real package's).
+        let mut claimed = vec![false; vols.pkgs.len()];
+        let mut entities: Vec<(Option<u32>, Option<usize>)> = Vec::new();
+        for &p in &real {
+            let name = self
+                .cache
+                .grp_name(self.cache.pkg_group(p))
+                .unwrap_or("")
+                .to_string();
+            let arch = self.cache.pkg_arch(p).unwrap_or("").to_string();
+            let vp = vols.by_key.get(&(name, arch)).copied();
+            if let Some(i) = vp {
+                claimed[i] = true;
+            }
+            entities.push((Some(p), vp));
+        }
+        for &i in &vol {
+            if !claimed[i] {
+                entities.push((None, Some(i)));
+            }
+        }
+        for (rp, vp) in entities {
+            let (name, arch) = match (rp, vp) {
+                (Some(p), _) => (
+                    self.cache
+                        .grp_name(self.cache.pkg_group(p))
+                        .unwrap_or("")
+                        .to_string(),
+                    self.cache.pkg_arch(p).unwrap_or("").to_string(),
+                ),
+                (None, Some(i)) => (vols.pkgs[i].name.clone(), vols.pkgs[i].arch.clone()),
+                (None, None) => continue,
+            };
+            let key = (name, arch);
+            if !has_vertag {
+                if all {
+                    let vers = self.merged_versions(rp, vp, vols);
+                    if vers.is_empty() {
+                        // Versionless package (virtual) — upstream's
+                        // FromPackage ALL inserts it into virtualPkgs.
+                        let v = match rp {
+                            Some(p) => VirtItem::Real(p),
+                            None => VirtItem::VolPkg(vp.unwrap()),
+                        };
+                        if !virt.contains(&v) {
+                            virt.push(v);
+                        }
+                    } else {
+                        out.extend(vers);
+                    }
+                } else if let Some(item) = self.merged_candidate(rp, vp, vols, &key, cand) {
+                    out.push(item);
+                } else {
+                    let v = match rp {
+                        Some(p) => VirtItem::Real(p),
+                        None => VirtItem::VolPkg(vp.unwrap()),
+                    };
+                    if !virt.contains(&v) {
+                        virt.push(v);
+                    }
+                }
+                continue;
+            }
+            // Version selectors.
+            let item = match ver.as_str() {
+                "installed" => rp.and_then(|p| {
+                    let c = self.cache.pkg_cur_ver(p);
+                    (c != 0).then_some(ShowItem::Ver(c))
+                }),
+                "candidate" => self.merged_candidate(rp, vp, vols, &key, cand),
+                "newest" => self.merged_versions(rp, vp, vols).into_iter().next(),
+                _ => {
+                    // pkgVersionMatch::Find — version pass over the
+                    // merged list, then self-provides (real pkgs only).
+                    let merged = self.merged_versions(rp, vp, vols);
+                    let mut found = merged
+                        .iter()
+                        .copied()
+                        .find(|&it| self.show_item_matches(it, vols, &ver, ver_is_rel));
+                    if found.is_none() {
+                        if let Some(p) = rp {
+                            let (pat, prefix) = match ver.strip_suffix('*') {
+                                Some(pp) => (pp, true),
+                                None => (ver.as_str(), false),
+                            };
+                            if !ver_is_rel {
+                                for prv in self.cache.pkg_provides(p) {
+                                    let pv = self.cache.prv_provide_version(prv).unwrap_or("");
+                                    if self.match_ver(Some(pv), pat, prefix)
+                                        || self.expr_matches(pat, Some(pv))
+                                    {
+                                        found = Some(ShowItem::Ver(self.cache.prv_version(prv)));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    found
+                }
+            };
+            match item {
+                Some(it) => out.push(it),
+                None => {
+                    let v = match rp {
+                        Some(p) => VirtItem::Real(p),
+                        None => VirtItem::VolPkg(vp.unwrap()),
+                    };
+                    if !virt.contains(&v) {
+                        virt.push(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `volatile_packages_from_string` stage equivalents over
+/// `VolatileWorld` — volatile packages live in the merged cache, so
+/// they participate in PACKAGENAME/FNMATCH/REGEX like real groups
+/// (TASK membership does not apply).
+fn volatile_packages_from_string_stage(
+    vols: &VolatileWorld,
+    cache: &sigmaos_apt_cache::cache::Cache,
+    cfg: &config::Config,
+    s: &str,
+    stage: u8,
+) -> Vec<usize> {
+    if vols.pkgs.is_empty() {
+        return Vec::new();
+    }
+    let native = cache.native_arch().to_string();
+    match stage {
+        // PACKAGENAME — `pkgs_from_pkgname` on (name, arch) keys.
+        1 => {
+            let mut name = s.to_string();
+            let mut arch = String::new();
+            if let Some(pos) = name.rfind(':') {
+                arch = name[pos + 1..].to_string();
+                name.truncate(pos);
+                if arch == "all" || arch == "native" {
+                    arch = cfg.find("APT::Architecture", "");
+                }
+            }
+            let matches: Vec<usize> = vols
+                .pkgs
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.name == name)
+                .map(|(i, _)| i)
+                .collect();
+            if matches.is_empty() {
+                return Vec::new();
+            }
+            if arch.is_empty() {
+                // FindPreferredPkg: native arch first, else first.
+                return vec![matches
+                    .iter()
+                    .copied()
+                    .find(|&i| vols.pkgs[i].arch == native)
+                    .unwrap_or(matches[0])];
+            }
+            let spec = sigmaos_apt_cache::util::ArchSpec::new(cfg, &arch, true);
+            let is_global = arch.contains('*');
+            let mut out = Vec::new();
+            for i in matches {
+                if !vols.pkgs[i].arch.is_empty() && spec.matches(&vols.pkgs[i].arch) {
+                    out.push(i);
+                    if !is_global {
+                        break;
+                    }
+                }
+            }
+            out
+        }
+        // FNMATCH / REGEX — `packages_from_glob` tail on group names.
+        3 | 4 => {
+            let is_regex = stage == 4;
+            let meta: &[char] = if is_regex {
+                &['.', '?', '+', '*', '|', '[', '^', '$']
+            } else {
+                &['.', '?', '*', '[', ']', '!']
+            };
+            let mut pat = s.to_string();
+            if !pat.chars().any(|c| meta.contains(&c)) {
+                return Vec::new();
+            }
+            let mut arch = "native".to_string();
+            let mut archfound = false;
+            if let Some(pos) = pat.rfind(':') {
+                let suffix = &pat[pos + 1..];
+                arch = suffix.to_string();
+                if !suffix.chars().any(|c| meta.contains(&c)) {
+                    pat.truncate(pos);
+                } else {
+                    arch = "native".to_string();
+                }
+                archfound = true;
+            }
+            // Name-matched volatile packages, deduped to one pkg per
+            // group name like grp_find_pkg does.
+            let mut by_name: Vec<(String, Vec<usize>)> = Vec::new();
+            for (i, p) in vols.pkgs.iter().enumerate() {
+                let matched = if is_regex {
+                    sigmaos_apt_cache::ere::is_match(
+                        &pat,
+                        &p.name,
+                        sigmaos_apt_cache::ere::EreOpts {
+                            icase: true,
+                            newline_anchors: false,
+                        },
+                    )
+                } else {
+                    sigmaos_apt_cache::util::fnmatch(&pat, &p.name)
+                };
+                if !matched {
+                    continue;
+                }
+                match by_name.iter_mut().find(|(n, _)| *n == p.name) {
+                    Some((_, v)) => v.push(i),
+                    None => by_name.push((p.name.clone(), vec![i])),
+                }
+            }
+            let resolved = if arch == "native" || arch == "all" {
+                native.clone()
+            } else {
+                arch.clone()
+            };
+            let mut out = Vec::new();
+            for (_, idxs) in by_name {
+                let pick = if archfound {
+                    idxs.iter()
+                        .copied()
+                        .find(|&i| vols.pkgs[i].arch == resolved)
+                } else {
+                    idxs.iter()
+                        .copied()
+                        .find(|&i| vols.pkgs[i].arch == native)
+                        .or_else(|| idxs.first().copied())
+                };
+                if let Some(i) = pick {
+                    out.push(i);
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
     }
 }
 
