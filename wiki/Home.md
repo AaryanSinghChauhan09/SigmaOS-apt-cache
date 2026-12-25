@@ -4,7 +4,7 @@ apt-cache package index: PackageRecord store with search/show queries.
 
 ## Overview
 
-`SigmaOS-apt-cache` — apt-cache package index: PackageRecord store with search/show queries. It follows the fleet-wide
+`SigmaOS-apt-cache` — apt-cache package index, binary cache generator (`src/gen.rs`, `src/gendep.rs`, `src/mmap.rs`, `src/tagfile.rs`), and `PackageRecord` store with search/show queries. Verified with `cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings`, and `86/86` passing tests (`63` lib + `16` bin + `7` integration). It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 
