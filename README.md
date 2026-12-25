@@ -33,6 +33,9 @@ sigmaos-apt-cache dump                     # raw pkgCache dump (versions, deps,
                                            # descs, package files, release files)
 sigmaos-apt-cache dotty [pkg...]           # GraphViz digraph of the dep graph
                                            # (`,`/`^` arg suffixes like apt)
+sigmaos-apt-cache xvcg [pkg...]            # xvcg graph format of the dep graph
+sigmaos-apt-cache showauto                 # auto-installed package names
+                                           # (extended_states, sorted)
 sigmaos-apt-cache search <ere> [...]       # regex search over names + long
                                            # descriptions (apt Search port:
                                            # translated descs, provider
