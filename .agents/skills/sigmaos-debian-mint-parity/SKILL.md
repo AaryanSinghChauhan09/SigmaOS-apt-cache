@@ -11,7 +11,7 @@ Apply this skill when aligning `SigmaOS-apt-cache` (`Package Management & Distro
 
 - **Debian Benchmark:** Debian `trixie` `dpkg`, `apt` 3.0 EDSP, `deb822` `.sources` with `signed-by=`, `sbuild`, `piuparts`, `autopkgtest`, and `SOURCE_DATE_EPOCH`
 - **Linux Mint Benchmark:** Arch `pacman`/`libalpm`, Mint `mintupdate`/`apt-mint`, Fedora `dnf5`/`rpm-ostree`, Gentoo `portage`/`USE` flags, and CachyOS `x86-64-v3` repo tuning
-- **Contract:** `provides`: `sigmaos-apt-cache` · `depends_on`: none
+- **Contract:** `provides`: none · `depends_on`: none
 
 ## 2. Packaging, FHS & Identity Rules
 
