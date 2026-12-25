@@ -18,12 +18,19 @@ pub mod deb;
 pub mod defaults;
 /// POSIX ERE engine (regcomp/regexec subset) for pattern selectors.
 pub mod ere;
+/// `contrib/error.cc` — the `GlobalError` message queue.
+pub mod err;
+pub mod gen;
+pub mod gendep;
+pub mod genutil;
 /// APT package-list index loading (`Packages` files, incl. compressed).
 pub mod lists;
+pub mod mmap;
 /// apt-pkg helper ports: fnmatch, arch specs, language/variant lists.
 pub mod preferences;
 pub mod sources;
 pub mod srcrecords;
+pub mod tagfile;
 pub mod util;
 
 pub use lists::{load_dir, parse_packages, ListsError};
@@ -389,6 +396,8 @@ pub fn parse_dep_names(field: &str) -> Vec<String> {
 /// Compares two Debian versions per Policy §5.6.12:
 /// `[epoch:]upstream[-debian-revision]`. Returns `None` for strings
 /// with no comparable content.
+pub const PACKAGE_VERSION: &str = "3.2.2";
+
 pub fn debian_version_cmp(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     use std::cmp::Ordering::*;
 

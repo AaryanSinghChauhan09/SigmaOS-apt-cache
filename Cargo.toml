@@ -11,7 +11,10 @@ name = "sigmaos_apt_cache"
 path = "src/lib.rs"
 
 [dependencies]
+bzip2 = "0.6.1"
 flate2 = "1"
+lz4_flex = "0.14.2"
+lzma-rs = "0.3.0"
 twox-hash = { version = "2.1.4", features = ["xxhash3_64"] }
 xz2 = "0.1"
 zstd = "0.13"

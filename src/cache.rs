@@ -14,6 +14,9 @@ use crate::config::Config;
 // ---------------------------------------------------------------------------
 // Struct sizes (3.2.2) — element stride for map_pointer<T> resolution.
 // ---------------------------------------------------------------------------
+pub const SIGNATURE: u32 = 0x98FE76DC;
+pub const MAJOR: u8 = 16;
+pub const MINOR: u8 = 0;
 pub const GRP_SZ: usize = 32;
 pub const PKG_SZ: usize = 44;
 pub const RLS_SZ: usize = 64;
@@ -34,7 +37,7 @@ const POOL_COUNT: usize = 26;
 // Field offsets inside each struct (bytes from struct start). The full
 // table is kept for port completeness even where no reader exists yet.
 #[allow(dead_code)]
-mod off {
+pub mod off {
     pub const GRP_NAME: usize = 0;
     pub const GRP_FIRST_PKG: usize = 4;
     pub const GRP_LAST_PKG: usize = 8;
@@ -166,12 +169,20 @@ pub mod dep {
 
 // pkgCache::Flag bits used by apt-cache.
 pub mod flag {
+    // PkgFFlags (PackageFile.Flags)
     pub const NOT_SOURCE: u8 = 1 << 0;
-    pub const NOT_AUTOMATIC: u8 = 1 << 1;
-    pub const BUT_AUTOMATIC_UPGRADES: u8 = 1 << 2;
-    pub const MULTIARCH_IMPLICIT: u8 = 1 << 3;
-    pub const IMPORTANT: u8 = 1 << 4;
-    pub const MULTIARCH_SPECIFIC: u8 = 1 << 5;
+    pub const LOCAL_SOURCE: u8 = 1 << 1;
+    pub const NO_PACKAGES: u8 = 1 << 2;
+    // ReleaseFileFlags (ReleaseFile.Flags)
+    pub const NOT_AUTOMATIC: u8 = 1 << 0;
+    pub const BUT_AUTOMATIC_UPGRADES: u8 = 1 << 1;
+    // ProvidesFlags (Provides.Flags)
+    pub const MULTIARCH_IMPLICIT: u8 = 1 << 5;
+    pub const ARCH_SPECIFIC: u8 = 1 << 6;
+    // PkgFlags (Package.Flags)
+    pub const PKG_AUTO: u8 = 1 << 0;
+    pub const PKG_ESSENTIAL: u8 = 1 << 3;
+    pub const PKG_IMPORTANT: u8 = 1 << 4;
 }
 
 // Version::VerMultiArch bits.
@@ -197,12 +208,11 @@ pub const INST_HOLDREINSTREQ: u8 = 3;
 pub const CUR_NOTINSTALLED: u8 = 0;
 pub const CUR_UNPACKED: u8 = 1;
 pub const CUR_HALFCONFIGURED: u8 = 2;
-pub const CUR_HALFINSTALLED: u8 = 3;
-pub const CUR_CONFIGFILES: u8 = 4;
-pub const CUR_CONFIGHALFINSTALLED: u8 = 5;
-pub const CUR_TRIGGERSAWAITED: u8 = 6;
-pub const CUR_TRIGGERSPENDING: u8 = 7;
-pub const CUR_INSTALLED: u8 = 8;
+pub const CUR_HALFINSTALLED: u8 = 4;
+pub const CUR_CONFIGFILES: u8 = 5;
+pub const CUR_INSTALLED: u8 = 6;
+pub const CUR_TRIGGERSAWAITED: u8 = 7;
+pub const CUR_TRIGGERSPENDING: u8 = 8;
 
 /// One alternative inside an or-grouped dependency (`DepAlt`).
 #[derive(Debug, Clone)]
