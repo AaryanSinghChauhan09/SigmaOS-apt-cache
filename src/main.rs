@@ -4824,6 +4824,10 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         help();
     }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("sigmaos-apt-cache {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if args.iter().any(|a| a == "showsrc") {
         let rest: Vec<String> = args
             .iter()
