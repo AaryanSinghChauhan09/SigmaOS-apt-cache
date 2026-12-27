@@ -3,7 +3,7 @@
 //! parsing, `URItoFileName`, `ParseQuoteWord`, path combinators,
 //! `checkArchitecture`/`getBuildProfiles`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::config::{vectorize, Config};
 use crate::util;
@@ -339,70 +339,61 @@ pub fn get_build_profiles(cfg: &Config) -> Vec<String> {
 }
 
 // -- path helpers (fileutl.cc) ----------------------------------------------
+//
+// `config::fl_not_dir`/`fl_extension` already match upstream (whole-string
+// `rfind`, whole string when no match). The wrappers below keep the
+// generator-side call sites on one module.
 
-/// `flNotFile` — strip the last path component.
+/// `flNotFile` — directory part of the path, INCLUDING the trailing
+/// '/'; `"./"` when there is no slash.
 pub fn fl_not_file(p: &str) -> String {
     match p.rfind('/') {
-        Some(i) if i > 0 => p[..i].to_string(),
-        Some(_) => "/".to_string(),
-        None => String::new(),
+        Some(i) => p[..=i].to_string(),
+        None => "./".to_string(),
     }
 }
 
-/// `flNotDir` — strip trailing slashes then the last component.
+/// `flNotDir` — basename after the last '/'; the whole string when
+/// there is no slash.
 pub fn fl_not_dir(p: &str) -> String {
-    let t = p.trim_end_matches('/');
-    match t.rfind('/') {
-        Some(i) if i > 0 => t[..i].to_string(),
-        Some(_) => "/".to_string(),
-        None => String::new(),
-    }
+    crate::config::fl_not_dir(p)
 }
 
-/// `flCombine` — join with '/'.
-pub fn fl_combine(a: &str, b: &str) -> String {
-    if a.is_empty() {
-        return b.to_string();
+/// `flCombine` — join with '/'. Empty `file` yields an EMPTY string
+/// upstream (not `dir`); absolute or `./`-prefixed file passes through.
+pub fn fl_combine(dir: &str, file: &str) -> String {
+    if file.is_empty() {
+        return String::new();
     }
-    if b.is_empty() {
-        return a.to_string();
+    if file.starts_with('/') || dir.is_empty() || file.starts_with("./") {
+        return file.to_string();
     }
-    if a.ends_with('/') {
-        format!("{}{}", a, b)
+    if dir.ends_with('/') {
+        format!("{}{}", dir, file)
     } else {
-        format!("{}/{}", a, b)
+        format!("{}/{}", dir, file)
     }
 }
 
-/// `flExtension` — extension without the dot, lowercased? upstream
-/// returns the part after the LAST '.' (no case folding).
+/// `flExtension` — text after the LAST '.' of the whole path; the
+/// whole path when there is no '.' at all (upstream quirk).
 pub fn fl_extension(p: &str) -> String {
-    let base = p.rsplit('/').next().unwrap_or(p);
-    match base.rfind('.') {
-        Some(i) if i > 0 => base[i + 1..].to_string(),
-        _ => String::new(),
-    }
+    crate::config::fl_extension(p)
 }
 
-/// `flAbsPath` — make absolute against cwd (lexical, no symlink).
+/// `flAbsPath` — `realpath(3)`: resolves symlinks and `.`/`..`;
+/// empty string + queued error on failure.
 pub fn fl_abs_path(p: &str) -> String {
-    if p.starts_with('/') {
+    if p == "/nonexistent/stdin" {
         return p.to_string();
     }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let joined = cwd.join(p);
-    // normalize . and .. lexically
-    let mut out = PathBuf::new();
-    for c in joined.components() {
-        match c {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
+    match std::fs::canonicalize(p) {
+        Ok(c) => c.to_string_lossy().into_owned(),
+        Err(e) => {
+            crate::err::error(format!("realpath: flAbsPath on {p} failed: {e}"));
+            String::new()
         }
     }
-    out.to_string_lossy().into_owned()
 }
 
 /// `FileExists` — true for regular files AND directories/links.
@@ -438,31 +429,96 @@ pub fn modification_time(p: &str) -> i64 {
     file_stat(p).map(|(_, m)| m).unwrap_or(0)
 }
 
-/// `GetListOfFilesInDir` — sorted list of files in `dir` whose
-/// extension is in `exts` (empty ext list = all files), optionally
-/// descending into subdirectories (`recursive`).
-pub fn list_of_files_in_dir(dir: &str, exts: &[&str], recursive: bool) -> Vec<String> {
+/// `Configuration::MatchAgainstConfig` — any pattern under
+/// `Dir::Ignore-Files-Silently` matching `str` (ERE, icase).
+pub fn match_against_config(cfg: &Config, root: &str, s: &str) -> bool {
+    for pat in cfg.subtree_values(root) {
+        if crate::config::ere_match(&pat, s).unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `GetListOfFilesInDir(Dir, Ext, SortList)` — non-recursive listing
+/// with upstream's filtering: dotfiles skipped, only regular files,
+/// extension whitelist (a name with no '.' counts as no-extension),
+/// run-parts-style character check, trailing-'.' rejection, and
+/// `Dir::Ignore-Files-Silently` suppressing the notices.
+pub fn list_of_files_in_dir(cfg: &Config, dir: &str, exts: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
+    if !directory_exists(dir) {
+        crate::err::error(format!(
+            "List of files can't be created as '{dir}' is not a directory"
+        ));
+        return out;
+    }
     let rd = match std::fs::read_dir(dir) {
         Ok(r) => r,
-        Err(_) => return out,
+        Err(e) => {
+            crate::err::error(format!("Unable to read {dir}: {e}"));
+            return out;
+        }
     };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            if recursive {
-                out.extend(list_of_files_in_dir(&p.to_string_lossy(), exts, recursive));
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        // skip "hidden" files
+        if name.starts_with('.') {
+            continue;
+        }
+        let file = fl_combine(dir, &name);
+        // Make sure it is a file and not something else. Upstream keys
+        // off d_type but falls back to stat for non-DT_REG entries —
+        // a symlink to a regular file is accepted.
+        let d_type_reg = ent.file_type().map(|t| t.is_file()).unwrap_or(false);
+        if !d_type_reg && !real_file_exists(&file) {
+            let d_ext = fl_extension(&name);
+            let is_dir = directory_exists(&file);
+            if is_dir && (d_ext.is_empty() || !exts.iter().any(|x| *x == d_ext)) {
+                continue;
+            }
+            if !match_against_config(cfg, "Dir::Ignore-Files-Silently", &name) {
+                crate::err::notice(format!(
+                    "Ignoring '{name}' in directory '{dir}' as it is not a regular file"
+                ));
             }
             continue;
         }
-        if exts.is_empty() {
-            out.push(p.to_string_lossy().into_owned());
+        // extension check: flExtension(name)==name means no extension
+        if !exts.is_empty() {
+            let d_ext = fl_extension(&name);
+            if d_ext == name {
+                // no extension
+                if !exts.iter().any(|x| x.is_empty()) {
+                    if !match_against_config(cfg, "Dir::Ignore-Files-Silently", &name) {
+                        crate::err::notice(format!(
+                            "Ignoring file '{name}' in directory '{dir}' as it has no filename extension"
+                        ));
+                    }
+                    continue;
+                }
+            } else if !exts.iter().any(|x| *x == d_ext) {
+                if !match_against_config(cfg, "Dir::Ignore-Files-Silently", &name) {
+                    crate::err::notice(format!(
+                        "Ignoring file '{name}' in directory '{dir}' as it has an invalid filename extension"
+                    ));
+                }
+                continue;
+            }
+        }
+        // run-parts-style character check (period allowed since Ext
+        // is non-empty here)
+        let mut bad = false;
+        for &c in name.as_bytes() {
+            if !(c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b':' || c == b'.') {
+                bad = true;
+                break;
+            }
+        }
+        if bad || name.ends_with('.') {
             continue;
         }
-        let ext = fl_extension(&p.to_string_lossy());
-        if exts.iter().any(|x| *x == ext) {
-            out.push(p.to_string_lossy().into_owned());
-        }
+        out.push(file);
     }
     out.sort();
     out

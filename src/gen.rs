@@ -2539,8 +2539,11 @@ impl Gen {
 
         let grp = self.pkg_group(pkg);
         // first version of this package → implicit deps on all other
-        // packages' versions in the group
-        if self.ver_next(verindex) == 0 {
+        // packages' versions in the group. Upstream tests
+        // `Pkg.VersionList()->NextVer == 0` — the head version has no
+        // successor, i.e. it is the ONLY version (and thus this one).
+        let head = self.pkg_version_list(pkg);
+        if head == verindex && self.ver_next(head) == 0 {
             let mut p = self.grp_package_list(grp);
             while p != 0 {
                 if self.pkg_id(p) != self.pkg_id(pkg) {
