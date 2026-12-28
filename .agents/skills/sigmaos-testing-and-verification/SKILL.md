@@ -9,8 +9,9 @@ Apply this skill before finalizing any code, config, or script change in `SigmaO
 
 ## 1. Observed Baseline
 
-- **Language:** `Rust` · **Source Files:** 19 (19022 LOC) · **Dedicated Test Files:** 2
+- **Language:** `Rust` · **Source Files:** 29 (30,928 LOC) · **Dedicated Test Files:** 1 integration suite + inline `#[cfg(test)]` modules (99 tests total)
 - **Rust `#![forbid(unsafe_code)]`:** Enabled
+- **Differential harness:** all 17 subcommands verified byte-identical (stdout+stderr+exit code) against the reference `apt-cache` on a fresh `pkgcache.bin` built via `apt-get -o Dir::Cache=/tmp/aptcache update`; the port accepts `--pkgcache FILE` for cache injection. **Always rebuild the reference cache before a sweep** — a stale `pkgcache.bin` produces false candidate-version diffs (apt lazily rebuilds in memory; the file lags).
 
 ## 2. Test Design Standards (AAA + FIRST)
 

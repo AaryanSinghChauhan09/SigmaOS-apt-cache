@@ -25,12 +25,22 @@ Use this skill whenever modifying `SigmaOS-apt-cache` code, tests, manifests, or
 
 ## 2. Current Status
 
-- **Working State:** Implemented — apt-cache CLI/library present; faithful-port audit pending
-- **Maturity:** Functional; pre-parity-audit
-- **Test Evidence:** 23 cargo tests; differential parity vs installed apt reference tooling not yet audited (tracked in wiki REMAINING_WORK.md)
-- **Next Milestone:** Audit/differential-verify against the installed apt-family reference, then port gaps
+- **Working State:** Implemented — pkgcache-native commands verified **byte-identical to apt-cache 3.2.2** on a fresh `pkgcache.bin`
+- **Maturity:** Implemented
+- **Test Evidence:** 99 cargo tests; live differential parity (zero diff) for `depends`/`rdepends` (incl. 340k-line `lib.*`), `madison`, `policy` (apt_preferences pins + sources.list origins), `showsrc`, `showpkg`, `unmet` (13k-line scan), `pkgnames`, `stats`, `dump` (1.65M lines), `dumpavail` (2M lines), `dotty` (619k-line graph), `xvcg` (619k-line graph), `showauto` (854 lines), `search` (82.5k-line full dump, multi-pattern, regex, UTF-8), `show` (ShowPackage+DisplayRecordV1: translated Description-en surgery, Description-md5, version selectors/globs/tasks/arch, AllVersions/ShowVirtuals via `-o`, DisplayRecordV2: pkgTagSection Write 3-pass rewrite engine — TFRewritePackageOrder, Remove/Rewrite tags, extended_states APT-Manual-Installed, APT-Sources Describe + status fallback, ShowFull APT-Pin/Candidate/Release, APT::Color tty gating — zero diff)
+- **Next Milestone:** dep-graph traversal (apt-get-style install simulation). All apt-cache 3.2.2 subcommands ported: `gencaches` (byte-identical caches), `?`/`~` pattern DSL + depcache matchers, volatile `.deb`/`.changes` records for `show` (`grep` does not exist in apt 3.2.2)
 - **CI Workflows:** .github/workflows/ci.yml
-- **Git State:** `main` @ ddd5810 clean, pushed
+- **Git State:** `main` clean, pushed
+- **`-o`/`--option` support:** live — `Conf->Set`-equivalent overrides applied after config-file parsing; verified byte-identical error paths and config effects (`AllVersions`, `ShowDependencyType`, `AllNames`, `ShowVirtuals`)
+
+### Differential-parity traps (learned the hard way)
+
+- **Stale `pkgcache.bin`**: `/var/cache/apt/pkgcache.bin` can lag the Packages indexes — apt lazily rebuilds in memory while this tool reads the file. Always differential-test against a fresh cache built via `apt-get -o Dir::Cache=/tmp/aptcache update` and pass `--pkgcache /tmp/aptcache/pkgcache.bin` to both tools.
+- **`APT::VersionList` is FIFO** (`VersionContainer<std::list>`), not sorted — insertion order is package-index order, duplicates preserved.
+- **libstdc++ `std::sort` is unstable** — `pkgPrioSortList` ties (arch variants) need `util::gnu_sort`, a faithful introsort port.
+- **`pkgTagSection::FindS` folding**: interior whitespace (trailing spaces before newlines, leading spaces on later continuation lines) is preserved verbatim; only the value's trailing whitespace is trimmed; `Description:\n cont` resolves to `cont`; extension keys (`Description-*`) match case-insensitively, known keys case-sensitively; last duplicate field wins.
+- **ERE bracket collation is locale-dependent**: `src/ere.rs` implements the glibc C/POSIX collseq model (verified under `C`/`C.UTF-8`): `\` is a literal char inside `[...]`, leading `]` literal, `-` is a range operator except first/before-`]`, range validity under `REG_ICASE` compares `toupper`-folded endpoints, `[A-z]` matches only `A-Za-z`. Under UTF-8 locales with ISO-14651 collation (en_US/en_IN etc.) glibc reorders punctuation vs letters, so exotic ranges like `[a\-z]`, `[]-a]`, `[_-z]` may compile/match differently — real apt itself diverges across locales; differential tests should run under `LC_ALL=C`.
+- **Empty `/release` selectors** (`apt-cache show bash/`): upstream `pkgVersionMatch("")` early-returns leaving *every* condition unset — distinct from `*` (MatchAll) and from any parsed field. `FileMatch(PkgFile)` then returns false for ReleaseFile-backed files but **true vacuously** for files without one (dpkg status archive `now`, volatile `.deb`s), so `bash/` resolves installed bash while a repo-only package's `pkg/` matches nothing. `parse_release("")` must yield an all-unset `ReleaseMatch`, and both `file_match`/`volatile_release_match` must only reject the empty set when a ReleaseFile exists. Note the selector split uses `find_last_of("/=")`: `bash/=` leaves `pkg="bash/"` (unresolvable → "No packages found", rc=100), while `bash/nonexistent` resolves the name but fails the version (silent, rc=0 via `virtualPkgs`).
 
 ## 3. Rules & Guidelines
 
