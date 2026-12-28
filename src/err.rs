@@ -107,6 +107,22 @@ pub fn revert_to_stack() {
     });
 }
 
+/// `GlobalError::RevertToStack` variant that returns the discarded
+/// messages instead of dropping them — for staged probes that must
+/// replay errors only when the whole selector chain fails.
+pub fn revert_to_stack_capture() -> Vec<(MsgType, String)> {
+    with(|s| {
+        let captured: Vec<(MsgType, String)> =
+            s.messages.drain(..).map(|m| (m.ty, m.text)).collect();
+        s.pending = false;
+        if let Some((saved, flag)) = s.stacks.pop() {
+            s.messages = saved;
+            s.pending = flag;
+        }
+        captured
+    })
+}
+
 /// `GlobalError::MergeWithStack` — restore saved messages to the FRONT
 /// of the current queue (chronological order), OR-ing pending flags.
 pub fn merge_with_stack() {
@@ -169,15 +185,39 @@ pub fn dump_errors(threshold: MsgType) {
             MsgType::Audit => "A: ",
             MsgType::Debug => "Debug: ",
         };
-        let mut first = true;
-        for line in text.split('\n') {
-            if first {
-                let _ = writeln!(err, "{prefix}{line}");
-                first = false;
-            } else {
-                let _ = writeln!(err, "   {line}");
+        // `GlobalError::Item::operator<<` — `\n`/`\r` are line breaks,
+        // runs of them collapse, continuation lines get a 3-space
+        // indent, and a trailing break emits no empty continuation.
+        let _ = write!(err, "{prefix}");
+        let bytes = text.as_bytes();
+        let n = bytes.len();
+        let mut line_start = 0usize;
+        let mut found_break = false;
+        while let Some(rel) = text[line_start..].find(['\n', '\r']) {
+            found_break = true;
+            let line_end = line_start + rel;
+            if line_start != 0 {
+                let _ = writeln!(err);
+                let _ = write!(err, "   ");
             }
+            let _ = write!(err, "{}", &text[line_start..line_end]);
+            let mut ls = line_end + 1;
+            while ls < n && matches!(bytes[ls], b'\n' | b'\r') {
+                ls += 1;
+            }
+            if ls >= n {
+                line_start = usize::MAX;
+                break;
+            }
+            line_start = ls;
         }
+        if !found_break {
+            let _ = write!(err, "{text}");
+        } else if line_start != usize::MAX {
+            let _ = writeln!(err);
+            let _ = write!(err, "   {}", &text[line_start..]);
+        }
+        let _ = writeln!(err);
     }
     let _ = err.flush();
 }

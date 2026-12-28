@@ -428,7 +428,7 @@ impl Cache {
         self.u32(idx as usize * VER_SZ + off::VER_HASH)
     }
     #[inline]
-    fn ver_id(&self, idx: u32) -> u32 {
+    pub fn ver_id(&self, idx: u32) -> u32 {
         self.u32(idx as usize * VER_SZ + off::VER_ID)
     }
     #[inline]
@@ -1055,6 +1055,13 @@ impl Cache {
             }
         }
         false
+    }
+
+    /// `PrvIterator::OwnerPkg` — the package owning the providing
+    /// version (`Provides.Version → ParentVer → ParentPkg`), not the
+    /// provided-name package in `Provides.ParentPkg`.
+    pub fn prv_owner_pkg(&self, idx: u32) -> u32 {
+        self.ver_parent_pkg(self.prv_version(idx))
     }
 
     /// ProvidesList of a version (PrvVer type — NextPkgProv chain).

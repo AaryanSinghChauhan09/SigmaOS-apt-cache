@@ -273,8 +273,10 @@ fn cmd_gencaches() -> ExitCode {
         let v = cfg.find_b("APT::Cache::Generate", true);
         cfg.set("pkgCacheFile::Generate", if v { "1" } else { "0" });
     }
-    // InitOutput: stdout not a tty → quiet=1 (unless explicitly set).
-    if !std::io::stdout().is_terminal() && !cfg.exists("quiet") {
+    // InitOutput: stdout not a tty → quiet=1 unless FindI resolves
+    // to something other than the -1 sentinel (unset/unparsable/-1
+    // all get overridden upstream).
+    if !std::io::stdout().is_terminal() && cfg.find_i("quiet", -1) == -1 {
         cfg.set("quiet", "1");
     }
     sigmaos_apt_cache::progress::install(&cfg);
@@ -672,17 +674,13 @@ fn cmd_policy(args: &[String]) -> ExitCode {
 
     // PackageList::FromCommandLine — a std::list PackageContainer:
     // insertion order preserved, duplicates NOT removed. Per argument
-    // the STRING selector chain runs; a total miss queues an
-    // "Unable to locate package" notice (suppressed under quiet).
+    // the STRING selector chain runs; a total miss queues the
+    // canNotFind* notices inside PackageFromString's error stack.
     let cfg = config::system_config();
     let mut resolver = DepResolver::new(&cache, &cfg, &prefs);
     let mut pkgset: Vec<u32> = Vec::new();
     for name in &pos {
-        let pkgs = resolver.packages_from_string(name);
-        if pkgs.is_empty() {
-            err::notice(format!("Unable to locate package {name}"));
-        }
-        pkgset.extend(pkgs);
+        pkgset.extend(resolver.packages_from_string(name).1);
     }
 
     for pkg in pkgset {
@@ -923,6 +921,13 @@ fn cmd_unmet(args: &[String]) -> ExitCode {
             /// The arg reached the TASK stage (deferred until the real
             /// policy exists — upstream tries it before FNMATCH/REGEX).
             task_arg: bool,
+            /// `?`/`~` arg — resolved by the full PackageFromString
+            /// chain once the depcache exists (PATTERN stage first).
+            pattern_arg: bool,
+            /// Per-stage queued messages + `canNotFind*` notices
+            /// (index = stage-1), replayed in stage order when the
+            /// arg matches nothing (upstream MergeWithStack).
+            stage_msgs: [Vec<(err::MsgType, String)>; 4],
         }
         let mut argpkgs: Vec<ArgPkgs> = Vec::new();
         let mut policy_needed = false;
@@ -937,19 +942,34 @@ fn cmd_unmet(args: &[String]) -> ExitCode {
                 pkg.truncate(p);
                 has_vertag = true;
             }
-            let s1 = probe.packages_from_string_stage(&pkg, 1);
+            let (r1, mut m1) = probe.packages_from_string_stage_capture(&pkg, 1);
+            let s1 = r1.pkgs;
             let task_arg = s1.is_empty() && is_task_pattern(&pkg);
             let pattern_arg = pkg.starts_with('?') || pkg.starts_with('~');
+            let mut stage_msgs: [Vec<(err::MsgType, String)>; 4] = Default::default();
+            if let Some(n) = r1.notice {
+                m1.push((err::MsgType::Notice, n));
+            }
+            stage_msgs[0] = m1;
             // FNMATCH/REGEX fallback — for TASK args these stand in
             // until the real TASK stage runs (or fails) below.
             let mut pkgs = if !s1.is_empty() {
                 s1
             } else {
-                let s3 = probe.packages_from_string_stage(&pkg, 3);
-                if !s3.is_empty() {
-                    s3
+                let (r3, mut m3) = probe.packages_from_string_stage_capture(&pkg, 3);
+                if let Some(n) = r3.notice {
+                    m3.push((err::MsgType::Notice, n));
+                }
+                stage_msgs[2] = m3;
+                if !r3.pkgs.is_empty() {
+                    r3.pkgs
                 } else {
-                    probe.packages_from_string_stage(&pkg, 4)
+                    let (r4, mut m4) = probe.packages_from_string_stage_capture(&pkg, 4);
+                    if let Some(n) = r4.notice {
+                        m4.push((err::MsgType::Notice, n));
+                    }
+                    stage_msgs[3] = m4;
+                    r4.pkgs
                 }
             };
             pkgs.sort_unstable();
@@ -965,6 +985,8 @@ fn cmd_unmet(args: &[String]) -> ExitCode {
                 has_vertag,
                 pkgs,
                 task_arg,
+                pattern_arg,
+                stage_msgs,
             });
         }
         let pb = if policy_needed {
@@ -975,22 +997,48 @@ fn cmd_unmet(args: &[String]) -> ExitCode {
         // TASK stage against the real policy — only yields matches
         // when the depcache built cleanly (BuildDepCache fails on pin
         // errors); otherwise the FNMATCH/REGEX fallback stands.
+        // PATTERN args resolve through the full PackageFromString
+        // chain (PATTERN → PACKAGENAME → TASK → FNMATCH → REGEX).
         if let Some(b) = &pb {
             if b.depcache_ok {
                 let mut resolver = DepResolver::new(&cache, &cfg, &b.prefs);
                 resolver.task_ok = true;
                 resolver.policy_ok = b.policy_ok;
                 for a in argpkgs.iter_mut() {
+                    if a.pattern_arg {
+                        let (_, mut t) = resolver.packages_from_string(&a.pkgpart);
+                        t.sort_unstable();
+                        t.dedup();
+                        a.pkgs = t;
+                        continue;
+                    }
                     if !a.task_arg {
                         continue;
                     }
-                    let s2 = resolver.packages_from_string_stage(&a.pkgpart, 2);
-                    if !s2.is_empty() {
-                        let mut t = s2;
+                    let (r2, mut m2) = resolver.packages_from_string_stage_capture(&a.pkgpart, 2);
+                    if let Some(n) = r2.notice {
+                        m2.push((err::MsgType::Notice, n));
+                    }
+                    a.stage_msgs[1] = m2;
+                    if !r2.pkgs.is_empty() {
+                        let mut t = r2.pkgs;
                         t.sort_unstable();
                         t.dedup();
                         a.pkgs = t;
                     }
+                }
+            }
+        }
+        // Args that matched no package merge PackageFromString's
+        // error stack upstream — replay the collected stage messages
+        // in stage order (PATTERN args self-report).
+        for a in &argpkgs {
+            if a.pattern_arg || !a.pkgs.is_empty() {
+                continue;
+            }
+            for msgs in &a.stage_msgs {
+                for (ty, text) in msgs {
+                    err::insert(*ty, text.clone());
                 }
             }
         }
@@ -3649,7 +3697,7 @@ fn cmd_showpkg(args: &[String]) -> ExitCode {
     probe.policy_ok = false;
     let mut need_policy = false;
     for name in &pos {
-        let s1 = probe.packages_from_string_stage(name, 1);
+        let s1 = probe.packages_from_string_stage_probe(name, 1).pkgs;
         if (s1.is_empty() && is_task_pattern(name))
             || name.starts_with('?')
             || name.starts_with('~')
@@ -3671,7 +3719,7 @@ fn cmd_showpkg(args: &[String]) -> ExitCode {
     for name in &pos {
         // apt's PackageList::FromCommandLine silently skips names
         // that match nothing.
-        for pkg in resolver.packages_from_string(name) {
+        for pkg in resolver.packages_from_string(name).1 {
             println!("Package: {}", pkg_fullname(&cache, pkg));
             println!("Versions: ");
             for ver in cache.pkg_versions(pkg) {
@@ -4392,6 +4440,18 @@ struct DepQuery {
     virtuals: std::collections::BTreeSet<u32>,
 }
 
+/// Outcome of one `PackageFrom*` selector stage.
+#[derive(Default)]
+struct StageOut {
+    /// Upstream `PackageFrom*` return — true once the stage matched
+    /// (for PATTERN even with zero matches; stages 1-4 imply non-empty).
+    found: bool,
+    pkgs: Vec<u32>,
+    /// `canNotFind*` notice text when the stage ran and matched
+    /// nothing (queued only when `ShowError` is set).
+    notice: Option<String>,
+}
+
 /// Selector/matcher state for `depends`/`rdepends` argument
 /// resolution — the `CacheSetHelperVirtuals` + `pkgVersionMatch` port.
 struct DepResolver<'a> {
@@ -4402,12 +4462,19 @@ struct DepResolver<'a> {
     index_files: std::collections::HashMap<u32, Option<std::rc::Rc<Vec<u8>>>>,
     /// `GetDepCache()` would return non-null — gates the TASK stage
     /// (`PackageFromTask` returns false when the depcache failed to
-    /// build, e.g. on pin-file errors).
+    /// build, e.g. on pin-file errors) and `ParsePattern`'s
+    /// `file->BuildDepCache()`.
     task_ok: bool,
     /// `GetPolicy()` would return non-null — gates candidate lookups
     /// (`getCandidateVer` yields no version when the policy is null,
     /// e.g. on an invalid `APT::Default-Release`).
     policy_ok: bool,
+    /// Lazily-built read-only depcache for the PATTERN stage
+    /// (`?automatic`/`?broken`/`?garbage`/`?phasing`/`?upgradable`).
+    depcache: Option<Box<sigmaos_apt_cache::depcache::DepCache<'a>>>,
+    /// `CacheSetHelper::ShowError` — depends/rdepends pass `helper(false)`
+    /// upstream, suppressing every canNotFind* notice.
+    show_pkg_errors: bool,
 }
 
 impl<'a> DepResolver<'a> {
@@ -4423,7 +4490,48 @@ impl<'a> DepResolver<'a> {
             index_files: std::collections::HashMap::new(),
             task_ok: true,
             policy_ok: true,
+            depcache: None,
+            show_pkg_errors: true,
         }
+    }
+
+    /// `pkgCacheFile::BuildDepCache` — builds the read-only depcache
+    /// once; `None` when `GetDepCache()` would be null (policy/pin
+    /// errors). Mirrors upstream: `ParsePattern` calls it before
+    /// parsing, so even `?true` requires a viable depcache.
+    fn depcache(&mut self) -> Option<&sigmaos_apt_cache::depcache::DepCache<'a>> {
+        if self.depcache.is_none() {
+            if !self.task_ok {
+                return None;
+            }
+            let auto = load_auto_installed(self.cfg, self.cache);
+            self.depcache = Some(Box::new(sigmaos_apt_cache::depcache::DepCache::new(
+                self.cache, self.cfg, self.prefs, &auto,
+            )));
+        }
+        self.depcache.as_deref()
+    }
+
+    /// `CacheSetHelper::PackageFromPattern` — `Some(matches)` once the
+    /// pattern parses (even with zero matches), `None` on parse
+    /// failure or depcache-build failure.
+    fn packages_from_pattern(&mut self, s: &str) -> Option<Vec<u32>> {
+        let cache = self.cache;
+        let cfg = self.cfg;
+        let dc = self.depcache()?;
+        let ctx = sigmaos_apt_cache::patterns::Ctx {
+            cache,
+            cfg,
+            dc: Some(dc),
+        };
+        let matcher = sigmaos_apt_cache::patterns::parse_pattern(s, &ctx)?;
+        let mut out = Vec::new();
+        for pkg in cache.all_pkgs() {
+            if matcher.eval_pkg(&ctx, pkg) {
+                out.push(pkg);
+            }
+        }
+        Some(out)
     }
 
     /// `getCandidateVer` gated on `GetPolicy()` — returns 0 (the
@@ -4463,13 +4571,23 @@ impl<'a> DepResolver<'a> {
     /// `PackageFromTask` — groups whose native-arch package's candidate
     /// version record matches `^Task:.*[, ]NAME([, ]|$)` (REG_NEWLINE,
     /// case-sensitive). `pattern` already has the `^` suffix stripped.
-    fn packages_from_task(&mut self, pattern: &str, arch: &str) -> Vec<u32> {
+    /// `None` when the stage does not run (no depcache) or regcomp
+    /// fails — the latter queues `Failed to compile task regexp` and
+    /// returns before `canNotFindTask` upstream.
+    fn packages_from_task(&mut self, pattern: &str, arch: &str) -> Option<Vec<u32>> {
         // PackageFromTask bails when GetDepCache() is null — before
         // the regexp is even compiled.
         if !self.task_ok {
-            return Vec::new();
+            return None;
         }
         let re = format!("^Task:.*[, ]{pattern}([, ]|$)");
+        let ere = match sigmaos_apt_cache::ere::Ere::compile(&re) {
+            Ok(e) => e,
+            Err(_) => {
+                err::error("Failed to compile task regexp".to_string());
+                return None;
+            }
+        };
         let mut out = Vec::new();
         for grp in self.cache.all_groups() {
             let pkg = self.cache.grp_find_pkg(grp, arch);
@@ -4490,8 +4608,7 @@ impl<'a> DepResolver<'a> {
                 continue;
             };
             let text = String::from_utf8_lossy(raw);
-            if sigmaos_apt_cache::ere::is_match(
-                &re,
+            if ere.is_match(
                 &text,
                 sigmaos_apt_cache::ere::EreOpts {
                     icase: false,
@@ -4501,18 +4618,31 @@ impl<'a> DepResolver<'a> {
                 out.push(pkg);
             }
         }
-        out
+        Some(out)
     }
 
-    /// `PackageFromFnmatch`/`PackageFromRegEx` shared shape: strip an
-    /// `:arch` suffix (unless the suffix itself is a pattern), filter
-    /// group names, resolve each group's arch package.
-    fn packages_from_glob(
-        &self,
-        pattern: &str,
-        arch_charset: &str,
-        is_regex: bool,
-    ) -> Option<Vec<u32>> {
+    /// `PackageFromFnmatch`/`PackageFromRegEx` shared shape: `APT::Cmd::
+    /// Pattern-Only` and charset gates, `:arch` suffix split (unless the
+    /// suffix itself is a pattern), group-name filter, arch-package
+    /// resolution. `Some((pkgs, stripped_pattern))` once the stage runs
+    /// (pkgs may be empty); `None` when upstream returns early.
+    fn packages_from_glob(&self, pattern: &str, is_regex: bool) -> Option<(Vec<u32>, String)> {
+        // APT::Cmd::Pattern-Only (Version::2.0::, on for modern apt).
+        if self.cfg.find_b("APT::Cmd::Pattern-Only", false) {
+            if is_regex {
+                let b = pattern.as_bytes();
+                if b.is_empty() || (b[0] != b'^' && b[b.len() - 1] != b'$') {
+                    return None;
+                }
+            } else {
+                // isfnmatch_strict — whitelist of plain pattern chars.
+                const STRICT: &[u8] =
+                    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.:*";
+                if pattern.bytes().any(|c| !STRICT.contains(&c)) {
+                    return None;
+                }
+            }
+        }
         let meta: &[char] = if is_regex {
             &['.', '?', '+', '*', '|', '[', '^', '$']
         } else {
@@ -4527,13 +4657,29 @@ impl<'a> DepResolver<'a> {
         if let Some(pos) = pat.rfind(':') {
             let suffix = &pat[pos + 1..];
             arch = suffix.to_string();
-            if !suffix.chars().any(|c| arch_charset.contains(c)) {
+            if !suffix.chars().any(|c| meta.contains(&c)) {
                 pat.truncate(pos);
             } else {
                 arch = "native".to_string();
             }
             archfound = true;
         }
+        // `PackageNameMatchesRegEx` — regcomp(REG_EXTENDED|REG_ICASE|
+        // REG_NOSUB) once; a failure queues `Regex compilation error`
+        // and the matcher never matches (upstream pattern=NULL), but
+        // the stage still runs and reports canNotFindRegEx.
+        let ere = if is_regex {
+            match sigmaos_apt_cache::ere::Ere::compile(&pat) {
+                Ok(e) => Some(e),
+                Err(msg) => {
+                    err::error(format!("Regex compilation error - {msg}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let regex_dead = is_regex && ere.is_none();
         let archs = sigmaos_apt_cache::util::get_architectures(self.cfg);
         let barbarian: Vec<String> = self
             .cfg
@@ -4544,9 +4690,10 @@ impl<'a> DepResolver<'a> {
         let mut out = Vec::new();
         for grp in self.cache.all_groups() {
             let gname = self.cache.grp_name(grp).unwrap_or("");
-            let matched = if is_regex {
-                sigmaos_apt_cache::ere::is_match(
-                    &pat,
+            let matched = if regex_dead {
+                false
+            } else if let Some(e) = &ere {
+                e.is_match(
                     gname,
                     sigmaos_apt_cache::ere::EreOpts {
                         icase: true,
@@ -4569,32 +4716,56 @@ impl<'a> DepResolver<'a> {
                 out.push(pkg);
             }
         }
-        if out.is_empty() {
-            None
-        } else {
-            Some(out)
-        }
+        Some((out, pat))
     }
 
-    /// `CacheSetHelper::PackageFromString` — first successful selector
-    /// in PATTERN → PACKAGENAME → TASK → FNMATCH → REGEX order.
-    /// PATTERN (`?`/`~` DSL) is not implemented and reports no match.
-    fn packages_from_string(&mut self, s: &str) -> Vec<u32> {
-        for stage in 1..=4u8 {
-            let v = self.packages_from_string_stage(s, stage);
-            if !v.is_empty() {
-                return v;
+    /// `CacheSetHelper::PackageFromString` — `(found, packages)`.
+    /// First successful selector in PATTERN → PACKAGENAME → TASK →
+    /// FNMATCH → REGEX order; `found` mirrors the upstream return
+    /// (a parsed pattern with zero matches still counts as found).
+    /// The whole chain runs inside the error stack: success reverts
+    /// it, total failure merges it. Failed stages queue their
+    /// `canNotFind*` notices (gated on `ShowError`).
+    fn packages_from_string(&mut self, s: &str) -> (bool, Vec<u32>) {
+        err::push_to_stack();
+        if s.starts_with('?') || s.starts_with('~') {
+            if let Some(v) = self.packages_from_pattern(s) {
+                err::revert_to_stack();
+                return (true, v);
             }
         }
-        Vec::new()
+        for stage in 1..=4u8 {
+            let r = self.packages_from_string_stage(s, stage);
+            if r.found {
+                err::revert_to_stack();
+                return (true, r.pkgs);
+            }
+            if self.show_pkg_errors {
+                if let Some(n) = r.notice {
+                    err::notice(n);
+                }
+            }
+        }
+        err::merge_with_stack();
+        (false, Vec::new())
     }
 
     /// One `PackageFromString` selector stage: 1=PACKAGENAME,
     /// 2=TASK, 3=FNMATCH, 4=REGEX.
-    fn packages_from_string_stage(&mut self, s: &str, stage: u8) -> Vec<u32> {
+    fn packages_from_string_stage(&mut self, s: &str, stage: u8) -> StageOut {
         match stage {
-            // PACKAGENAME
-            1 => pkgs_from_pkgname(self.cache, self.cfg, s),
+            // PACKAGENAME — `canNotFindPkgName` queues
+            // "Unable to locate package %s" (pkgstring = raw arg).
+            1 => {
+                let pkgs = pkgs_from_pkgname(self.cache, self.cfg, s);
+                StageOut {
+                    found: !pkgs.is_empty(),
+                    notice: pkgs
+                        .is_empty()
+                        .then(|| format!("Unable to locate package {s}")),
+                    pkgs,
+                }
+            }
             // TASK: optional :arch suffix, then a trailing '^'.
             2 => {
                 let mut task = s.to_string();
@@ -4603,22 +4774,63 @@ impl<'a> DepResolver<'a> {
                     arch = task[pos + 1..].to_string();
                     task.truncate(pos);
                 }
-                if !task.is_empty() && task.ends_with('^') {
-                    task.pop();
-                    self.packages_from_task(&task, &arch)
-                } else {
-                    Vec::new()
+                if task.is_empty() || !task.ends_with('^') {
+                    return StageOut::default();
+                }
+                task.pop();
+                let Some(pkgs) = self.packages_from_task(&task, &arch) else {
+                    return StageOut::default();
+                };
+                StageOut {
+                    found: !pkgs.is_empty(),
+                    notice: pkgs
+                        .is_empty()
+                        .then(|| format!("Couldn't find task '{task}'")),
+                    pkgs,
                 }
             }
-            // FNMATCH then REGEX.
-            3 => self
-                .packages_from_glob(s, ".?*[]!", false)
-                .unwrap_or_default(),
-            4 => self
-                .packages_from_glob(s, ".?+*|[^$", true)
-                .unwrap_or_default(),
-            _ => Vec::new(),
+            // FNMATCH then REGEX — canNotFind* reports the
+            // arch-stripped pattern.
+            3 | 4 => {
+                let is_regex = stage == 4;
+                let Some((pkgs, pat)) = self.packages_from_glob(s, is_regex) else {
+                    return StageOut::default();
+                };
+                let kind = if is_regex { "regex" } else { "glob" };
+                StageOut {
+                    found: !pkgs.is_empty(),
+                    notice: pkgs
+                        .is_empty()
+                        .then(|| format!("Couldn't find any package by {kind} '{pat}'")),
+                    pkgs,
+                }
+            }
+            _ => StageOut::default(),
         }
+    }
+
+    /// Stage probe for lazy-policy checks — discards any errors the
+    /// stage queues (regex/task compile failures), matching upstream
+    /// short-circuit probes that never reach compilation.
+    fn packages_from_string_stage_probe(&mut self, s: &str, stage: u8) -> StageOut {
+        err::push_to_stack();
+        let r = self.packages_from_string_stage(s, stage);
+        err::revert_to_stack();
+        r
+    }
+
+    /// Stage probe that also returns the errors the stage queued —
+    /// `unmet`'s phased resolution replays them only when the arg
+    /// matches nothing (upstream MergeWithStack on total failure).
+    fn packages_from_string_stage_capture(
+        &mut self,
+        s: &str,
+        stage: u8,
+    ) -> (StageOut, Vec<(err::MsgType, String)>) {
+        err::push_to_stack();
+        let r = self.packages_from_string_stage(s, stage);
+        let msgs = err::revert_to_stack_capture();
+        (r, msgs)
     }
 
     /// Would resolving `arg` (a `name[=ver|/rel|…]` selector) reach a
@@ -4638,7 +4850,7 @@ impl<'a> DepResolver<'a> {
             pkg.truncate(pos);
             has_vertag = true;
         }
-        let s1 = self.packages_from_string_stage(&pkg, 1);
+        let s1 = self.packages_from_string_stage_probe(&pkg, 1).pkgs;
         if s1.is_empty() && is_task_pattern(&pkg) {
             return true;
         }
@@ -4649,11 +4861,14 @@ impl<'a> DepResolver<'a> {
             if !s1.is_empty() {
                 return true;
             }
-            let s3 = self.packages_from_string_stage(&pkg, 3);
+            let s3 = self.packages_from_string_stage_probe(&pkg, 3).pkgs;
             if !s3.is_empty() {
                 return true;
             }
-            return !self.packages_from_string_stage(&pkg, 4).is_empty();
+            return !self
+                .packages_from_string_stage_probe(&pkg, 4)
+                .pkgs
+                .is_empty();
         }
         false
     }
@@ -4756,7 +4971,7 @@ impl<'a> DepResolver<'a> {
         }
         // PackageFrom(STRING) — errors are suppressed (helper ShowError
         // is false for ShowDepends).
-        let mut pkgs = self.packages_from_string(&pkg);
+        let mut pkgs = self.packages_from_string(&pkg).1;
         pkgs.sort_unstable();
         pkgs.dedup();
         for p in pkgs {
@@ -4968,18 +5183,43 @@ impl<'a> DepResolver<'a> {
             has_vertag = true;
         }
         // PackageFromString stages over real+volatile packages.
+        // PATTERN (`?`/`~`) matches only real cache records — volatile
+        // `.deb`s are not in the pkgcache. The whole chain runs inside
+        // the error stack like upstream PackageFromString.
+        err::push_to_stack();
         let mut real: Vec<u32> = Vec::new();
         let mut vol: Vec<usize> = Vec::new();
-        for stage in 1..=4u8 {
-            real = self.packages_from_string_stage(&pkg, stage);
-            vol = volatile_packages_from_string_stage(vols, self.cache, self.cfg, &pkg, stage);
-            real.sort_unstable();
-            real.dedup();
-            vol.sort_unstable();
-            vol.dedup();
-            if !real.is_empty() || !vol.is_empty() {
-                break;
+        let mut stage_found = false;
+        if pkg.starts_with('?') || pkg.starts_with('~') {
+            if let Some(v) = self.packages_from_pattern(&pkg) {
+                real = v;
+                stage_found = true;
             }
+        }
+        if !stage_found {
+            for stage in 1..=4u8 {
+                let r = self.packages_from_string_stage(&pkg, stage);
+                real = r.pkgs;
+                vol = volatile_packages_from_string_stage(vols, self.cache, self.cfg, &pkg, stage);
+                real.sort_unstable();
+                real.dedup();
+                vol.sort_unstable();
+                vol.dedup();
+                if !real.is_empty() || !vol.is_empty() {
+                    stage_found = true;
+                    break;
+                }
+                if self.show_pkg_errors {
+                    if let Some(n) = r.notice {
+                        err::notice(n);
+                    }
+                }
+            }
+        }
+        if stage_found {
+            err::revert_to_stack();
+        } else {
+            err::merge_with_stack();
         }
         // Entities: real packages (index order) claim the volatile
         // package sharing their (name, arch); remaining volatile
@@ -5162,6 +5402,21 @@ fn volatile_packages_from_string_stage(
         // FNMATCH / REGEX — `packages_from_glob` tail on group names.
         3 | 4 => {
             let is_regex = stage == 4;
+            // Same APT::Cmd::Pattern-Only gates as the real stage.
+            if cfg.find_b("APT::Cmd::Pattern-Only", false) {
+                if is_regex {
+                    let b = s.as_bytes();
+                    if b.is_empty() || (b[0] != b'^' && b[b.len() - 1] != b'$') {
+                        return Vec::new();
+                    }
+                } else {
+                    const STRICT: &[u8] =
+                        b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.:*";
+                    if s.bytes().any(|c| !STRICT.contains(&c)) {
+                        return Vec::new();
+                    }
+                }
+            }
             let meta: &[char] = if is_regex {
                 &['.', '?', '+', '*', '|', '[', '^', '$']
             } else {
@@ -5183,13 +5438,22 @@ fn volatile_packages_from_string_stage(
                 }
                 archfound = true;
             }
+            // The real-package stage already queued any regcomp
+            // error; a failed compile yields no volatile matches.
+            let ere = if is_regex {
+                sigmaos_apt_cache::ere::Ere::compile(&pat).ok()
+            } else {
+                None
+            };
+            if is_regex && ere.is_none() {
+                return Vec::new();
+            }
             // Name-matched volatile packages, deduped to one pkg per
             // group name like grp_find_pkg does.
             let mut by_name: Vec<(String, Vec<usize>)> = Vec::new();
             for (i, p) in vols.pkgs.iter().enumerate() {
-                let matched = if is_regex {
-                    sigmaos_apt_cache::ere::is_match(
-                        &pat,
+                let matched = if let Some(e) = &ere {
+                    e.is_match(
                         &p.name,
                         sigmaos_apt_cache::ere::EreOpts {
                             icase: true,
@@ -5688,6 +5952,9 @@ fn cmd_dep_query(args: &[String], reverse: bool) -> ExitCode {
     let prefs = pb.prefs;
     let cfg = config::system_config();
     let mut resolver = DepResolver::new(&cache, &cfg, &prefs);
+    // ShowDepends uses `CacheSetHelperVirtuals helper(false)` —
+    // ShowError=false suppresses all canNotFind* notices.
+    resolver.show_pkg_errors = false;
     let mut query = DepQuery::default();
     for arg in &o.pos {
         resolver.versions_from_arg(&mut query, arg, false);
@@ -5933,9 +6200,10 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
-    // InitOutput — non-tty stdout implies quiet=1 unless explicitly
-    // configured (affects DumpErrors' threshold for every command).
-    if !std::io::stdout().is_terminal() && !cfg.exists("quiet") {
+    // InitOutput — non-tty stdout implies quiet=1 unless FindI
+    // resolves off the -1 sentinel (affects DumpErrors' threshold
+    // for every command).
+    if !std::io::stdout().is_terminal() && cfg.find_i("quiet", -1) == -1 {
         config::cli_override("quiet", "1");
     }
 

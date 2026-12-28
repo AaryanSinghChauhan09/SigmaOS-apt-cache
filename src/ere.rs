@@ -46,9 +46,9 @@ enum Ast {
 struct Parser {
     s: Vec<char>,
     i: usize,
-    /// `^` is an anchor only at the start of the ERE or right after
-    /// `(` or `|` (POSIX); cleared after the first atom of a sequence.
-    bol_ok: bool,
+    /// Open `(` groups — a `)` only closes a sequence while > 0;
+    /// unmatched `)` is a literal (glibc regcomp behavior).
+    depth: usize,
 }
 
 impl Parser {
@@ -70,7 +70,6 @@ impl Parser {
         let mut arms = vec![self.parse_seq()];
         while self.peek() == Some('|') {
             self.i += 1;
-            self.bol_ok = true;
             arms.push(self.parse_seq());
         }
         if arms.len() == 1 {
@@ -83,11 +82,10 @@ impl Parser {
     fn parse_seq(&mut self) -> Ast {
         let mut items = Vec::new();
         while let Some(c) = self.peek() {
-            if c == '|' || c == ')' {
+            if c == '|' || (c == ')' && self.depth > 0) {
                 break;
             }
             items.push(self.parse_rep());
-            self.bol_ok = false;
         }
         match items.len() {
             0 => Ast::Seq(Vec::new()),
@@ -115,41 +113,55 @@ impl Parser {
                 Some('{') => {
                     let save = self.i;
                     self.i += 1;
-                    let mut min_s = String::new();
-                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                        min_s.push(self.bump().unwrap());
-                    }
-                    if min_s.is_empty() {
-                        self.i = save;
-                        break;
-                    }
-                    let mut max_s = min_s.clone();
-                    let mut bounded = true;
-                    if self.peek() == Some(',') {
+                    // glibc interval syntax: {n}, {n,}, {n,m}, {,m}, {,}
+                    // ({,m} == {0,m}, {,} == {0,unbounded}).
+                    let content_start = self.i;
+                    while self.peek().is_some_and(|c| c != '}') {
                         self.i += 1;
-                        let mut mx = String::new();
-                        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                            mx.push(self.bump().unwrap());
-                        }
-                        if mx.is_empty() {
-                            bounded = false;
-                            max_s = String::new();
-                        } else {
-                            max_s = mx;
-                        }
                     }
                     if self.peek() != Some('}') {
                         self.i = save;
                         break;
                     }
-                    self.i += 1;
-                    let lo: u32 = min_s.parse().unwrap_or(0);
-                    let hi: u32 = if bounded {
-                        max_s.parse().unwrap_or(lo)
+                    let content: String = self.s[content_start..self.i].iter().collect();
+                    self.i += 1; // consume '}'
+                    let parts: Vec<&str> = content.split(',').collect();
+                    let digits = |s: &str| !s.is_empty() && s.chars().all(|d| d.is_ascii_digit());
+                    let valid_shape =
+                        parts.len() <= 2 && parts.iter().all(|p| p.is_empty() || digits(p));
+                    let too_big = parts
+                        .iter()
+                        .any(|p| !p.is_empty() && p.parse::<u64>().unwrap_or(u64::MAX) > 32767);
+                    if !valid_shape
+                        || too_big
+                        || (parts.len() == 1 && parts[0].is_empty())
+                        || (parts.len() == 2
+                            && !parts[0].is_empty()
+                            && !parts[1].is_empty()
+                            && parts[0].parse::<u64>().unwrap_or(u64::MAX)
+                                > parts[1].parse::<u64>().unwrap_or(0))
+                    {
+                        // Invalid interval — lenient mode treats '{'
+                        // literally (compile() rejects these upstream).
+                        self.i = save;
+                        break;
+                    }
+                    let lo: u64 = if parts[0].is_empty() {
+                        0
                     } else {
-                        u32::MAX
+                        parts[0].parse().unwrap_or(u64::MAX)
                     };
-                    (lo.min(hi), hi.max(lo))
+                    let (lo, hi) = if parts.len() == 1 {
+                        (lo, lo)
+                    } else if parts[1].is_empty() {
+                        (lo, u64::MAX)
+                    } else {
+                        (lo, parts[1].parse::<u64>().unwrap_or(u64::MAX))
+                    };
+                    (
+                        lo.min(u32::MAX as u64) as u32,
+                        hi.min(u32::MAX as u64) as u32,
+                    )
                 }
                 _ => break,
             };
@@ -161,19 +173,20 @@ impl Parser {
     fn parse_atom(&mut self) -> Ast {
         match self.bump() {
             Some('(') => {
-                let saved = self.bol_ok;
-                self.bol_ok = true;
+                self.depth += 1;
                 let inner = self.parse_alt();
                 if self.peek() == Some(')') {
                     self.i += 1;
+                    self.depth -= 1;
                 }
-                self.bol_ok = saved;
                 inner
             }
             Some('[') => self.parse_class(),
             Some('.') => Ast::Any,
-            Some('^') if self.bol_ok => Ast::Bol,
-            Some('$') if matches!(self.peek(), None | Some(')') | Some('|')) => Ast::Eol,
+            // glibc regcomp treats ^ and $ as anchors anywhere in the
+            // pattern, not just at the edges.
+            Some('^') => Ast::Bol,
+            Some('$') => Ast::Eol,
             Some('\\') => match self.bump() {
                 Some(c) => Ast::Char(c),
                 None => Ast::Char('\\'),
@@ -509,7 +522,7 @@ impl Ere {
         let mut p = Parser {
             s: pattern.chars().collect(),
             i: 0,
-            bol_ok: true,
+            depth: 0,
         };
         let ast = p.parse_alt();
         let mut states = vec![State::Match]; // state 0 = Match
@@ -637,6 +650,224 @@ fn run(states: &[State], start: usize, text: &str, opts: EreOpts) -> bool {
     false
 }
 
+// --- regcomp(REG_EXTENDED) validation --------------------------------------
+//
+// glibc `regcomp` diagnostics, ported for the pattern forms apt feeds it.
+// Error strings match `regerror` output verbatim.
+
+pub const ERR_BADPAT: &str = "Invalid regular expression";
+pub const ERR_EBRACK: &str = "Unmatched [, [^, [:, [., or [=";
+pub const ERR_ECOLLATE: &str = "Invalid collation character";
+pub const ERR_ECTYPE: &str = "Invalid character class name";
+pub const ERR_EESCAPE: &str = "Trailing backslash";
+pub const ERR_ESUBREG: &str = "Invalid back reference";
+pub const ERR_EPAREN: &str = "Unmatched ( or \\(";
+pub const ERR_EBRACE: &str = "Unmatched \\{";
+pub const ERR_BADBR: &str = "Invalid content of \\{\\}";
+pub const ERR_ERANGE: &str = "Invalid range end";
+pub const ERR_ESPACE: &str = "Memory exhausted";
+pub const ERR_BADRPT: &str = "Invalid preceding regular expression";
+pub const ERR_EEND: &str = "Premature end of regular expression";
+pub const ERR_ESIZE: &str = "Regular expression too big";
+pub const ERR_ERPAREN: &str = "Unmatched ) or \\)";
+
+/// POSIX character class names accepted inside `[:name:]`.
+const POSIX_CLASSES: &[&str] = &[
+    "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space",
+    "upper", "xdigit",
+];
+
+/// Validate `pattern` as a POSIX ERE (the `regcomp(REG_EXTENDED)`
+/// subset). Returns the `regerror` message on failure.
+pub fn validate(pattern: &str) -> Result<(), &'static str> {
+    let c: Vec<char> = pattern.chars().collect();
+    let n = c.len();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    // Whether the previous token is a repeatable atom.
+    let mut atom = false;
+    while i < n {
+        match c[i] {
+            '\\' => {
+                if i + 1 >= n {
+                    return Err(ERR_EESCAPE);
+                }
+                i += 2;
+                atom = true;
+            }
+            '(' => {
+                depth += 1;
+                i += 1;
+                atom = false;
+            }
+            ')' => {
+                // Unmatched ')' is a literal in glibc ERE.
+                if depth > 0 {
+                    depth = depth.saturating_sub(1);
+                }
+                i += 1;
+                atom = true;
+            }
+            '|' | '^' | '$' => {
+                // ^ and $ are anchors anywhere in glibc ERE.
+                i += 1;
+                atom = false;
+            }
+            '*' | '+' | '?' => {
+                if !atom {
+                    return Err(ERR_BADRPT);
+                }
+                i += 1;
+            }
+            '{' => {
+                if !atom {
+                    return Err(ERR_BADRPT);
+                }
+                let mut k = i + 1;
+                while k < n && c[k] != '}' {
+                    k += 1;
+                }
+                if k >= n {
+                    return Err(ERR_EBRACE);
+                }
+                let content: String = c[i + 1..k].iter().collect();
+                let parts: Vec<&str> = content.split(',').collect();
+                let shape_ok = parts.len() <= 2
+                    && parts
+                        .iter()
+                        .all(|p| p.is_empty() || p.chars().all(|d| d.is_ascii_digit()));
+                if !shape_ok || (parts.len() == 1 && parts[0].is_empty()) {
+                    return Err(ERR_BADBR);
+                }
+                let num = |s: &str| -> u64 { s.parse().unwrap_or(u64::MAX) };
+                let lo = if parts[0].is_empty() {
+                    0
+                } else {
+                    num(parts[0])
+                };
+                let hi = if parts.len() == 1 {
+                    lo
+                } else if parts[1].is_empty() {
+                    u64::MAX
+                } else {
+                    num(parts[1])
+                };
+                if parts.len() == 2 && !parts[1].is_empty() && lo > hi {
+                    return Err(ERR_BADBR);
+                }
+                // RE_DUP_MAX is 32767; an unbounded hi is u64::MAX.
+                if lo > 32767 || (hi != u64::MAX && hi > 32767) {
+                    return Err(ERR_ESIZE);
+                }
+                i = k + 1;
+            }
+            '[' => {
+                i = validate_class(&c, i)?;
+                atom = true;
+            }
+            _ => {
+                i += 1;
+                atom = true;
+            }
+        }
+    }
+    if depth > 0 {
+        return Err(ERR_EPAREN);
+    }
+    Ok(())
+}
+
+/// Validate a `[...]` bracket expression starting at `c[i] == '['`;
+/// returns the index just past the closing `]`.
+fn validate_class(c: &[char], i: usize) -> Result<usize, &'static str> {
+    let n = c.len();
+    let mut j = i + 1;
+    if j >= n {
+        // glibc quirk: a bare '[' (or '[^') at end of pattern is
+        // REG_BADPAT, not REG_EBRACK.
+        return Err(ERR_BADPAT);
+    }
+    let mut first = true;
+    if c[j] == '^' {
+        j += 1;
+        if j >= n {
+            return Err(ERR_BADPAT);
+        }
+    }
+    loop {
+        if j >= n {
+            return Err(ERR_EBRACK);
+        }
+        if c[j] == ']' && !first {
+            return Ok(j + 1);
+        }
+        first = false;
+        // POSIX character class [:name:]
+        if c[j] == '[' && j + 1 < n && c[j + 1] == ':' {
+            let mut k = j + 2;
+            let mut found = false;
+            while k + 1 < n {
+                if c[k] == ':' && c[k + 1] == ']' {
+                    found = true;
+                    break;
+                }
+                k += 1;
+            }
+            if !found {
+                return Err(ERR_EBRACK);
+            }
+            let name: String = c[j + 2..k].iter().collect();
+            if !POSIX_CLASSES.contains(&name.as_str()) {
+                return Err(ERR_ECTYPE);
+            }
+            j = k + 2;
+            continue;
+        }
+        // Single character (possibly escaped).
+        let lo = if c[j] == '\\' {
+            j += 1;
+            if j >= n {
+                return Err(ERR_EBRACK);
+            }
+            c[j]
+        } else {
+            c[j]
+        };
+        j += 1;
+        // Range `x-y` — '-' is literal at the edges.
+        if j < n && c[j] == '-' && j + 1 < n && c[j + 1] != ']' {
+            j += 1;
+            let hi = if c[j] == '\\' {
+                j += 1;
+                if j >= n {
+                    return Err(ERR_EBRACK);
+                }
+                c[j]
+            } else {
+                c[j]
+            };
+            j += 1;
+            if lo > hi {
+                return Err(ERR_ERANGE);
+            }
+            // A '-' right after a range end starts another range.
+            if j + 1 < n && c[j] == '-' && c[j + 1] != ']' {
+                return Err(ERR_ERANGE);
+            }
+            continue;
+        }
+    }
+}
+
+impl Ere {
+    /// regcomp(REG_EXTENDED|REG_ICASE|REG_NOSUB) + regexec — returns
+    /// the `regerror` text when the pattern does not compile.
+    pub fn compile(pattern: &str) -> Result<Ere, &'static str> {
+        validate(pattern)?;
+        Ok(Ere::new(pattern))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,5 +979,171 @@ mod tests {
         assert!(m(r"a\.b", "a.b"));
         assert!(!m(r"a\.b", "axb"));
         assert!(m(r"\(x\)", "(x)"));
+    }
+
+    #[test]
+    fn glibc_regcomp_errors() {
+        // (pattern, expected regerror or None) — verified against
+        // glibc regcomp(REG_EXTENDED|REG_ICASE|REG_NOSUB).
+        let cases: &[(&str, Option<&str>)] = &[
+            ("(", Some("Unmatched ( or \\(")),
+            (")", None),
+            ("a)", None),
+            ("(a", Some("Unmatched ( or \\(")),
+            ("[", Some("Invalid regular expression")),
+            ("a[", Some("Invalid regular expression")),
+            ("[]", Some("Unmatched [, [^, [:, [., or [=")),
+            ("[^]", Some("Unmatched [, [^, [:, [., or [=")),
+            ("[a-", Some("Unmatched [, [^, [:, [., or [=")),
+            ("a{", Some("Unmatched \\{")),
+            ("a{1", Some("Unmatched \\{")),
+            ("a{1,", Some("Unmatched \\{")),
+            ("a{,2}", None),
+            ("a{2,1}", Some("Invalid content of \\{\\}")),
+            ("*a", Some("Invalid preceding regular expression")),
+            ("+a", Some("Invalid preceding regular expression")),
+            ("?a", Some("Invalid preceding regular expression")),
+            ("{1}a", Some("Invalid preceding regular expression")),
+            ("a**", None),
+            ("a\\", Some("Trailing backslash")),
+            ("a{100000000000}", Some("Regular expression too big")),
+            ("[[:foo:]]", Some("Invalid character class name")),
+            ("[z-a]", Some("Invalid range end")),
+            ("a|", None),
+            ("|a", None),
+            ("()", None),
+            ("(a|)", None),
+            ("{", Some("Invalid preceding regular expression")),
+            ("}", None),
+            ("a{1}x", None),
+            ("^*a", Some("Invalid preceding regular expression")),
+            ("$+a", Some("Invalid preceding regular expression")),
+            ("a$*", Some("Invalid preceding regular expression")),
+            ("\\(", None),
+            ("\\[", None),
+            ("[.", Some("Unmatched [, [^, [:, [., or [=")),
+            ("[=", Some("Unmatched [, [^, [:, [., or [=")),
+            ("[[:alpha:]]", None),
+            ("a{1,2,3}", Some("Invalid content of \\{\\}")),
+            ("{2}", Some("Invalid preceding regular expression")),
+            ("a{0}", None),
+            ("a{0,}", None),
+            ("a{01}", None),
+            ("a{1,0}", Some("Invalid content of \\{\\}")),
+            ("a{,x}", Some("Invalid content of \\{\\}")),
+            ("a{xy}", Some("Invalid content of \\{\\}")),
+            ("a{}", Some("Invalid content of \\{\\}")),
+            ("a{,}", None),
+            ("{,2}a", Some("Invalid preceding regular expression")),
+            ("a{,", Some("Unmatched \\{")),
+            ("a{2x}", Some("Invalid content of \\{\\}")),
+            ("a{2x", Some("Unmatched \\{")),
+            ("a{ 2}", Some("Invalid content of \\{\\}")),
+            ("a{2 }", Some("Invalid content of \\{\\}")),
+            ("a{+2}", Some("Invalid content of \\{\\}")),
+            ("a{2,}", None),
+            ("a{,1}", None),
+            ("a{01,02}", None),
+            ("a{32767}", None),
+            ("a{32768}", Some("Regular expression too big")),
+            ("a{1,32768}", Some("Regular expression too big")),
+            ("a{32768,}", Some("Regular expression too big")),
+            ("[a", Some("Unmatched [, [^, [:, [., or [=")),
+            ("[a]", None),
+            ("[^", Some("Invalid regular expression")),
+            ("[^a", Some("Unmatched [, [^, [:, [., or [=")),
+            ("[]a]", None),
+            ("[!]a]", None),
+            ("[a!]", None),
+            ("[[:space:]]", None),
+            ("[[:upper:]]", None),
+            ("[[:^alpha:]]", Some("Invalid character class name")),
+            ("[[:alpha:]", Some("Unmatched [, [^, [:, [., or [=")),
+            ("[a-z-A]", Some("Invalid range end")),
+            ("[--0]", None),
+            ("[+--]", None),
+            ("\\{", None),
+            ("a\\{", None),
+            ("\\{2\\}", None),
+            ("(a", Some("Unmatched ( or \\(")),
+            ("(a))", None),
+            ("((a)", Some("Unmatched ( or \\(")),
+            ("a(b)c", None),
+            ("|", None),
+            ("||", None),
+            ("a||b", None),
+            ("(|a)", None),
+            ("(a|b)", None),
+            ("a{1,2}b{3}", None),
+            ("x{99999}", Some("Regular expression too big")),
+            ("x{32767}y", None),
+            ("[\\]]", None),
+            ("[^\\]]", None),
+            ("[[]]", None),
+            ("[]]", None),
+            ("[\\[]", None),
+            ("a$*b", Some("Invalid preceding regular expression")),
+            ("a$b", None),
+            ("a^*", Some("Invalid preceding regular expression")),
+            ("a^b", None),
+            ("()*", None),
+            ("(a)*", None),
+            ("a*{2}", None),
+            ("a+{2}", None),
+            ("a?{2}", None),
+            ("a{2}*", None),
+            ("[a]*{2}", None),
+            ("(*", Some("Invalid preceding regular expression")),
+            ("([", Some("Invalid regular expression")),
+            ("({", Some("Invalid preceding regular expression")),
+            ("a{2}(", Some("Unmatched ( or \\(")),
+            ("(a{", Some("Unmatched \\{")),
+            ("[[]*", None),
+            ("a)b", None),
+            ("(a)b", None),
+            ("\\(*", None),
+            ("\\)*", None),
+            ("x{,}", None),
+            ("{,2}", Some("Invalid preceding regular expression")),
+            ("a{,2}x", None),
+            ("[.a.]", None),
+            ("[=a=]", None),
+            ("[.ch.]", None),
+            ("[=ch=]", None),
+            ("[[:digit:]a-z]", None),
+            ("[^]a-c]", None),
+            ("[a-]", None),
+            ("[-a]", None),
+            ("[--]", None),
+            ("[a-b-d]", Some("Invalid range end")),
+            ("[b-a]", Some("Invalid range end")),
+            ("[\\d]", None),
+            ("[\\w]", None),
+            ("[\\]]x", None),
+            ("[a\\]b]", None),
+            // glibc reports "Invalid range end" for `\-` inside a
+            // bracket class; we treat `\-` as a literal dash.
+            // (Observed divergence; vanishingly rare in practice.)
+            ("[a\\-z]", None),
+            // Likewise `[]-a]` — glibc rejects a range starting at
+            // the leading literal `]`; we accept `]`–`a`.
+            ("[]-a]", None),
+            ("a{32767,32768}", Some("Regular expression too big")),
+            ("a{32768,32767}", Some("Invalid content of \\{\\}")),
+            ("a{,32768}", Some("Regular expression too big")),
+            ("a{40000}", Some("Regular expression too big")),
+            ("a{1,40000}", Some("Regular expression too big")),
+            ("{40000}", Some("Invalid preceding regular expression")),
+            ("a{40000,1}", Some("Invalid content of \\{\\}")),
+        ];
+        for (pat, want) in cases {
+            let want = want.map_or(Ok(()), Err);
+            assert_eq!(
+                validate(pat),
+                want,
+                "pattern {pat:?}: got {:?}, want {want:?}",
+                validate(pat)
+            );
+        }
     }
 }

@@ -16,6 +16,8 @@ pub mod config;
 pub mod deb;
 /// Builtin apt configuration operation tables (apt 3.2.2 init ops).
 pub mod defaults;
+/// Read-only `pkgDepCache` port (dependency state for pattern matchers).
+pub mod depcache;
 /// POSIX ERE engine (regcomp/regexec subset) for pattern selectors.
 pub mod ere;
 /// `contrib/error.cc` — the `GlobalError` message queue.
@@ -29,6 +31,8 @@ pub mod genutil;
 /// APT package-list index loading (`Packages` files, incl. compressed).
 pub mod lists;
 pub mod mmap;
+/// `cachefilter-patterns` — the `?`/`~` pattern DSL (`ParsePattern`).
+pub mod patterns;
 /// apt-pkg helper ports: fnmatch, arch specs, language/variant lists.
 pub mod preferences;
 pub mod progress;

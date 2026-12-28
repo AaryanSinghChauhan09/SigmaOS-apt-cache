@@ -20,12 +20,21 @@ pub fn tolower_ascii(s: &str) -> String {
 
 /// POSIX fnmatch with FNM_CASEFOLD — supports `*`, `?`, `[...]`, `[!...]`.
 pub fn fnmatch(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    fnmatch_inner(&p, &t)
+    fnmatch_flags(pattern, text, true)
 }
 
-fn fnmatch_inner(p: &[char], t: &[char]) -> bool {
+/// POSIX fnmatch with flags=0 (case-sensitive) — arch-spec matching.
+pub fn fnmatch_cs(pattern: &str, text: &str) -> bool {
+    fnmatch_flags(pattern, text, false)
+}
+
+fn fnmatch_flags(pattern: &str, text: &str, casefold: bool) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    fnmatch_inner(&p, &t, casefold)
+}
+
+fn fnmatch_inner(p: &[char], t: &[char], casefold: bool) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_p, mut star_t) = (usize::MAX, 0usize);
     while ti < t.len() {
@@ -43,7 +52,7 @@ fn fnmatch_inner(p: &[char], t: &[char]) -> bool {
                     continue;
                 }
                 '[' => {
-                    if let Some((matched, next)) = match_class(&p[pi..], t[ti]) {
+                    if let Some((matched, next)) = match_class(&p[pi..], t[ti], casefold) {
                         if matched {
                             pi += next;
                             ti += 1;
@@ -52,7 +61,12 @@ fn fnmatch_inner(p: &[char], t: &[char]) -> bool {
                     }
                 }
                 c => {
-                    if c.eq_ignore_ascii_case(&t[ti]) {
+                    let eq = if casefold {
+                        c.eq_ignore_ascii_case(&t[ti])
+                    } else {
+                        c == t[ti]
+                    };
+                    if eq {
                         pi += 1;
                         ti += 1;
                         continue;
@@ -75,7 +89,7 @@ fn fnmatch_inner(p: &[char], t: &[char]) -> bool {
 }
 
 /// Match a `[...]` class starting at p[0]=='['. Returns (matched, class_len).
-fn match_class(p: &[char], c: char) -> Option<(bool, usize)> {
+fn match_class(p: &[char], c: char, casefold: bool) -> Option<(bool, usize)> {
     let mut i = 1;
     let mut negate = false;
     if i < p.len() && (p[i] == '!' || p[i] == '^') {
@@ -87,15 +101,26 @@ fn match_class(p: &[char], c: char) -> Option<(bool, usize)> {
     while i < p.len() && (p[i] != ']' || first) {
         first = false;
         if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
-            let lo = p[i].to_ascii_lowercase();
-            let hi = p[i + 2].to_ascii_lowercase();
-            let cl = c.to_ascii_lowercase();
+            let (lo, hi, cl) = if casefold {
+                (
+                    p[i].to_ascii_lowercase(),
+                    p[i + 2].to_ascii_lowercase(),
+                    c.to_ascii_lowercase(),
+                )
+            } else {
+                (p[i], p[i + 2], c)
+            };
             if cl >= lo && cl <= hi {
                 matched = true;
             }
             i += 3;
         } else {
-            if p[i].eq_ignore_ascii_case(&c) {
+            let eq = if casefold {
+                p[i].eq_ignore_ascii_case(&c)
+            } else {
+                p[i] == c
+            };
+            if eq {
                 matched = true;
             }
             i += 1;
@@ -276,9 +301,10 @@ fn arch_tuple_map(cfg: &Config) -> &'static HashMap<String, Vec<String>> {
 }
 
 /// ArchToTuple — 3-tuple result gets "base" prepended (triplet compat).
+/// Upstream strips a leading `linux-` then looks the result up once.
 fn arch_to_tuple(map: &HashMap<String, Vec<String>>, arch: &str) -> Vec<String> {
     let stripped = arch.strip_prefix("linux-").unwrap_or(arch);
-    match map.get(stripped).or_else(|| map.get(arch)) {
+    match map.get(stripped) {
         Some(t) => {
             let mut r = t.clone();
             if r.len() == 3 {
@@ -365,9 +391,9 @@ impl ArchSpec {
         }
         let pkgarch = complete_arch(self.map, arch, !self.is_pattern);
         if self.is_pattern {
-            fnmatch(&self.complete, &pkgarch)
+            fnmatch_cs(&self.complete, &pkgarch)
         } else {
-            fnmatch(&pkgarch, &self.complete)
+            fnmatch_cs(&pkgarch, &self.complete)
         }
     }
 }
