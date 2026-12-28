@@ -12,7 +12,7 @@ use std::process::ExitCode;
 
 use sigmaos_apt_cache::config;
 use sigmaos_apt_cache::err;
-use sigmaos_apt_cache::{deb, util};
+use sigmaos_apt_cache::{deb, genutil, util};
 use sigmaos_apt_cache::{load_dir, PackageCache};
 
 const DEFAULT_LISTS: &str = "/var/lib/apt/lists";
@@ -1481,6 +1481,10 @@ struct VolatileWorld {
     files: Vec<VolatileFile>,
     /// `provide_name` -> index into `files`.
     by_provide: HashMap<String, usize>,
+    /// `.changes` arg -> file indices of its verified entries, in
+    /// `Files()` order — upstream expands the arg into one pseudo
+    /// package per listed file (`AddVolatileFile`'s `VolatileCmdL`).
+    changes_args: HashMap<String, Vec<usize>>,
 }
 
 impl VolatileWorld {
@@ -1491,6 +1495,7 @@ impl VolatileWorld {
             by_key: HashMap::new(),
             files: Vec::new(),
             by_provide: HashMap::new(),
+            changes_args: HashMap::new(),
         }
     }
 
@@ -1555,13 +1560,115 @@ fn volatile_add_deb(world: &mut VolatileWorld, arg: &str, abs: &str, native: &st
     Vec::new()
 }
 
+/// Inner `pkgSourceList::AddVolatileFile(name)` for `.changes`
+/// entries: registers `.deb`/`.ddeb` files (same dedup and error
+/// cascade as the command-line path), recurses into nested
+/// `.changes`, and returns the file indices upstream would append
+/// to `VolatileCmdL` — the pseudo args `ShowPackage` resolves.
+/// `dsc`/source-dir/`Packages` index types are not modeled; those
+/// entries are still hash-verified by the caller.
+fn volatile_add_inner(
+    world: &mut VolatileWorld,
+    name: &str,
+    native: &str,
+    cfg: &config::Config,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    if !deb::file_exists(name) {
+        // `FileExists == false` → AddVolatileFile returns false
+        // silently; nothing is pushed to VolatileCmdL.
+        return out;
+    }
+    let ext = deb::fl_extension(name);
+    if ext == "changes" {
+        volatile_add_changes_into(world, name, native, cfg, &mut out);
+        return out;
+    }
+    if ext != "deb" && ext != "ddeb" {
+        // dsc / source dir / Packages|Sources index types — not
+        // modeled for `show`; upstream would still push the name.
+        return out;
+    }
+    let abs = deb::abs_path(name).unwrap_or_else(|| name.to_string());
+    if let Some(fi) = world.files.iter().position(|f| f.abs_path == abs) {
+        // FindInCache dedup → warning; upstream still pushes the
+        // pseudo arg, which resolves to the already-merged package.
+        err::warning(format!(
+            "Duplicate sources.list entry {}",
+            world.files[fi].abs_path
+        ));
+        out.push(fi);
+        return out;
+    }
+    let errs = volatile_add_deb(world, name, &abs, native);
+    if !errs.is_empty() {
+        for e in errs {
+            err::error(e);
+        }
+        err::error("The package lists or status file could not be parsed or opened.".to_string());
+        return out;
+    }
+    out.push(world.files.len() - 1);
+    out
+}
+
+/// `pkgSourceList::AddVolatileFile` `changes` branch +
+/// `debSrcRecordParser::Files` + per-file `VerifyFile`, appending
+/// pseudo file indices to `out`. Parse failure or an empty file
+/// list returns quietly (upstream returns false and
+/// `AddVolatileBinaryFile` ignores it — no "Unsupported file").
+/// Verification runs after each file is registered, so a mismatch
+/// leaves earlier registrations in place and aborts the rest.
+fn volatile_add_changes_into(
+    world: &mut VolatileWorld,
+    arg: &str,
+    native: &str,
+    cfg: &config::Config,
+    out: &mut Vec<usize>,
+) {
+    let raw = match std::fs::read(arg) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let text = String::from_utf8_lossy(&raw);
+    let Some(parsed) = sigmaos_apt_cache::changes::parse_files(&text) else {
+        return;
+    };
+    if parsed.entries.is_empty() {
+        return;
+    }
+    // `basedir = flNotFile(File)` then `flCombine(basedir, file.Path)`
+    // per entry — file.Path already carries the `Directory:` prefix.
+    let basedir = genutil::fl_not_file(arg);
+    for entry in &parsed.entries {
+        let name = genutil::fl_combine(&basedir, &entry.path);
+        let fis = volatile_add_inner(world, &name, native, cfg);
+        out.extend(fis);
+        if !sigmaos_apt_cache::changes::verify_file(&name, entry, cfg) {
+            err::error(format!(
+                "The file {name} does not match with the hashes in the {arg} file!"
+            ));
+            return;
+        }
+    }
+}
+
+/// `AddVolatileFile` `changes` branch for a command-line arg —
+/// records the pseudo file indices under `world.changes_args`.
+fn volatile_add_changes(world: &mut VolatileWorld, arg: &str, native: &str, cfg: &config::Config) {
+    let mut out = Vec::new();
+    volatile_add_changes_into(world, arg, native, cfg, &mut out);
+    world.changes_args.insert(arg.to_string(), out);
+}
+
 /// `GetAllPackagesAsPseudo` + `AddIfVolatile` for `show`: walk the
-/// positional args, registering volatile `.deb`/`.ddeb` files into
-/// `world` (upstream merges them into the cache before resolution).
-/// Volatile-record failures queue `_error->Error` upstream-style and
-/// the pseudo package is simply skipped — resolution continues and
-/// the pending error decides the exit code later.
-fn volatile_scan_args(args: &[String], native: &str) -> VolatileWorld {
+/// positional args, registering volatile `.deb`/`.ddeb`/`.changes`
+/// files into `world` (upstream merges them into the cache before
+/// resolution). Volatile-record failures queue `_error->Error`
+/// upstream-style and the pseudo package is simply skipped —
+/// resolution continues and the pending error decides the exit code
+/// later.
+fn volatile_scan_args(args: &[String], native: &str, cfg: &config::Config) -> VolatileWorld {
     let mut world = VolatileWorld::new();
     for arg in args {
         if !is_volatile_arg(arg) {
@@ -1574,9 +1681,7 @@ fn volatile_scan_args(args: &[String], native: &str) -> VolatileWorld {
                 continue;
             }
             if ext == "changes" {
-                // .changes expansion needs the Files:/Checksums
-                // machinery plus hash verification — not yet ported.
-                err::error(format!("Unsupported file {arg} given on commandline"));
+                volatile_add_changes(&mut world, arg, native, cfg);
                 continue;
             }
             let abs = deb::abs_path(arg).unwrap_or_else(|| arg.clone());
@@ -1617,9 +1722,14 @@ fn volatile_scan_args(args: &[String], native: &str) -> VolatileWorld {
                 if ext == "deb" || ext == "ddeb" || ext == "changes" {
                     if deb::file_exists(head) {
                         if ext == "changes" {
-                            // .changes expansion needs the Files:/
-                            // Checksums machinery — not yet ported.
-                            err::error(format!("Unsupported file {arg} given on commandline"));
+                            volatile_add_changes(&mut world, head, native, cfg);
+                            // The `name/release` pseudo args carry the
+                            // release, which is a no-op for volatile
+                            // files — key the expansion under the
+                            // full arg spelling for resolution.
+                            if let Some(fis) = world.changes_args.remove(head) {
+                                world.changes_args.insert(arg.clone(), fis);
+                            }
                         } else {
                             let abs = deb::abs_path(head).unwrap_or_else(|| head.to_string());
                             if !world.files.iter().any(|f| f.abs_path == abs) {
@@ -2718,7 +2828,7 @@ fn cmd_show(args: &[String]) -> ExitCode {
     // registered as volatile index files up front (upstream merges
     // them into the cache before name resolution).
     let native = cache.native_arch().to_string();
-    let world = volatile_scan_args(&o.pos, &native);
+    let world = volatile_scan_args(&o.pos, &native, &cfg);
     // Upstream builds the policy lazily: GetDepCache runs up front
     // only for CANDIDATE selection (!AllVersions) or volatile `.deb`
     // args in ALL mode; `=candidate` vertags, TASK selectors and
@@ -2768,8 +2878,18 @@ fn cmd_show(args: &[String]) -> ExitCode {
             if is_volatile_arg(arg) {
                 // ShowPackage volatile branch: FindPkg(arg) resolves the
                 // self-provide; each providing version becomes the
-                // package's candidate and joins the verset.
-                if let Some(&fi) = world.by_provide.get(arg.as_str()) {
+                // package's candidate and joins the verset. `.changes`
+                // args expand to one pseudo package per listed file.
+                let fis: Vec<usize> = if let Some(fis) = world.changes_args.get(arg.as_str()) {
+                    fis.clone()
+                } else {
+                    world
+                        .by_provide
+                        .get(arg.as_str())
+                        .map(|&fi| vec![fi])
+                        .unwrap_or_default()
+                };
+                for fi in fis {
                     let recs = world.files[fi].recs.clone();
                     for ri in recs {
                         let rec = &world.recs[ri as usize];

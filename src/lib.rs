@@ -10,6 +10,8 @@ use std::fmt;
 
 /// pkgcache.bin on-disk cache decoder (apt-pkg/pkgcache.cc port).
 pub mod cache;
+/// `.changes` volatile-file expansion (`AddVolatileFile` changes branch).
+pub mod changes;
 /// apt `Configuration` tree + `ReadConfigFile` parser port.
 pub mod config;
 /// `.deb` volatile-record reader (`debDebFile`/`GetContent` port).
