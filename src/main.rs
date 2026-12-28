@@ -5216,6 +5216,12 @@ impl<'a> DepResolver<'a> {
                 }
             }
         }
+        // The local PackageSet is a std::set<PkgIterator> — package
+        // index order, deduplicated, regardless of which stage hit.
+        real.sort_unstable();
+        real.dedup();
+        vol.sort_unstable();
+        vol.dedup();
         if stage_found {
             err::revert_to_stack();
         } else {
