@@ -402,27 +402,6 @@ fn decode_pkgcache(
         .map_err(|e| fail(format!("cannot decode {path}: {e:?}")))
 }
 
-/// `pkgPolicy::pkgPolicy` — the `APT::Default-Release` master override.
-/// The value must name an available release (matched against every
-/// package file's Archive/Codename/Version, or be a `k=v` spec); on
-/// success a `release` pin with priority 990 is prepended to the
-/// defaults table. Queues the upstream error and returns false when
-/// the value names no release.
-fn apply_default_release(
-    prefs: &mut sigmaos_apt_cache::preferences::Preferences,
-    cache: &sigmaos_apt_cache::cache::Cache,
-) -> bool {
-    match check_default_release(cache) {
-        Ok(v) => {
-            if !v.is_empty() {
-                prefs.prepend_default_release(v);
-            }
-            true
-        }
-        Err(()) => false,
-    }
-}
-
 /// The `pkgPolicy` constructor's `APT::Default-Release` handling:
 /// returns the configured value when it names an available release
 /// (or is empty), `Err(())` after queueing the upstream error when it
@@ -473,6 +452,65 @@ fn check_default_release(cache: &sigmaos_apt_cache::cache::Cache) -> Result<Stri
         return Err(());
     }
     Ok(defrel)
+}
+
+/// Outcome of `pkgCacheFile::BuildPolicy` — the built policy plus the
+/// two success flags upstream callers branch on.
+struct PolicyBuild {
+    /// The `pkgPolicy` contents (pin priorities + default-release pin).
+    prefs: sigmaos_apt_cache::preferences::Preferences,
+    /// `GetPolicy()` would return non-null: the `pkgPolicy` ctor ran
+    /// without a pending error (no prior error and a valid
+    /// `APT::Default-Release`). Pin-file errors do NOT clear this —
+    /// upstream releases the Policy object before re-checking
+    /// `PendingError`, so `GetPolicy()` stays non-null even when pin
+    /// files queued errors.
+    policy_ok: bool,
+    /// `BuildPolicy()` returned true — nothing was pending after the
+    /// pin files were read, so `GetDepCache()` can succeed.
+    depcache_ok: bool,
+}
+
+/// `pkgCacheFile::BuildPolicy`: the `pkgPolicy` ctor
+/// (`APT::Default-Release` validation) runs before any pin file is
+/// read, and a pending error at ctor time leaves `GetPolicy()` null
+/// and skips `ReadPinFile`/`ReadPinDir` entirely. Afterwards the
+/// Policy object is released unconditionally.
+fn build_policy(cache: &sigmaos_apt_cache::cache::Cache, opts: &PrefOpts) -> PolicyBuild {
+    let failed = || PolicyBuild {
+        prefs: sigmaos_apt_cache::preferences::Preferences::default(),
+        policy_ok: false,
+        depcache_ok: false,
+    };
+    if err::pending_error() {
+        return failed();
+    }
+    let defrel = match check_default_release(cache) {
+        Ok(v) => v,
+        Err(()) => return failed(),
+    };
+    let mut prefs = load_preferences(opts);
+    if !defrel.is_empty() {
+        prefs.prepend_default_release(defrel);
+    }
+    let depcache_ok = !err::pending_error();
+    PolicyBuild {
+        prefs,
+        policy_ok: true,
+        depcache_ok,
+    }
+}
+
+/// `CacheSetHelper::PackageFromTask`'s pattern test: an optional
+/// `:arch` suffix is stripped at the last colon, then the pattern
+/// must end with `^`. Reaching this stage builds the depcache
+/// upstream, so callers use it to detect lazy policy construction.
+fn is_task_pattern(s: &str) -> bool {
+    let pat = match s.rfind(':') {
+        Some(pos) => &s[..pos],
+        None => s,
+    };
+    pat.ends_with('^')
 }
 
 /// Origin string for a version's index file, madison-style. Prefers
@@ -576,17 +614,19 @@ fn cmd_policy(args: &[String]) -> ExitCode {
     };
     let (path, arch, pos, sources_dir) = (o.pkgcache, o.arch, o.pos, o.sources_dir);
     let pref_opts = o.prefs;
-    let mut prefs = load_preferences(&pref_opts);
     let origins = load_origin_map(sources_dir.as_ref());
     let cache = match decode_pkgcache(&path, arch) {
         Ok(c) => c,
         Err(code) => return code,
     };
-    // pkgPolicy construction — Policy() always builds it (validates
-    // APT::Default-Release and prepends its pin).
-    if !apply_default_release(&mut prefs, &cache) {
+    // Policy() builds the policy up front (GetPolicy) — a null policy
+    // (a pending error at ctor time or an invalid APT::Default-Release)
+    // aborts the command; pin-file errors leave the policy usable.
+    let pb = build_policy(&cache, &pref_opts);
+    if !pb.policy_ok {
         return dispatch_exit(false);
     }
+    let prefs = pb.prefs;
     // No arguments: "Package files:" + "Pinned packages:" sections.
     if pos.is_empty() {
         println!("Package files:");
@@ -813,14 +853,14 @@ fn cmd_showauto(args: &[String]) -> ExitCode {
         Err(code) => return code,
     };
     let (path, arch) = (o.pkgcache, o.arch);
-    let mut prefs = load_preferences(&o.prefs);
     let cache = match decode_pkgcache(&path, arch) {
         Ok(c) => c,
         Err(code) => return code,
     };
     // ShowAuto() always builds the depcache — BuildDepCache fails when
     // BuildPolicy queued an error (bad pin files), leaving no depcache.
-    if !apply_default_release(&mut prefs, &cache) || err::pending_error() {
+    let pb = build_policy(&cache, &o.prefs);
+    if !pb.depcache_ok {
         return dispatch_exit(false);
     }
     let cfg = config::system_config();
@@ -863,20 +903,132 @@ fn cmd_unmet(args: &[String]) -> ExitCode {
             }
         }
     } else {
-        // UnMet() only builds the depcache (→ policy + pin files) for
-        // the CANDIDATE version selection used with package arguments.
-        let mut prefs = load_preferences(&o.prefs);
-        if !apply_default_release(&mut prefs, &cache) {
-            return dispatch_exit(false);
+        // UnMet() resolves args via VersionList::FromCommandLine
+        // (CANDIDATE fallback). PackageFromString's stages run without
+        // policy except TASK (GetDepCache) and the unimplemented
+        // PATTERN stage; matched packages then hit GetPolicy for
+        // candidate selection. Pin files are therefore read lazily —
+        // only once resolution actually needs the policy.
+        let cfg = config::system_config();
+        let empty = sigmaos_apt_cache::preferences::Preferences::default();
+        let mut probe = DepResolver::new(&cache, &cfg, &empty);
+        probe.task_ok = false;
+        probe.policy_ok = false;
+        struct ArgPkgs {
+            pkgpart: String,
+            ver: String,
+            ver_is_rel: bool,
+            has_vertag: bool,
+            pkgs: Vec<u32>,
+            /// The arg reached the TASK stage (deferred until the real
+            /// policy exists — upstream tries it before FNMATCH/REGEX).
+            task_arg: bool,
         }
+        let mut argpkgs: Vec<ArgPkgs> = Vec::new();
+        let mut policy_needed = false;
         for name in &pos {
-            let pkg = resolve_pkg(&cache, name);
-            if pkg == 0 {
-                continue;
+            let mut pkg = name.clone();
+            let mut ver = String::new();
+            let mut ver_is_rel = false;
+            let mut has_vertag = false;
+            if let Some(p) = pkg.rfind(['/', '=']) {
+                ver = pkg[p + 1..].to_string();
+                ver_is_rel = pkg.as_bytes()[p] == b'/';
+                pkg.truncate(p);
+                has_vertag = true;
             }
-            let cand = candidate_version(&cache, &prefs, pkg);
-            if cand != 0 {
-                vers.push((pkg, cand));
+            let s1 = probe.packages_from_string_stage(&pkg, 1);
+            let task_arg = s1.is_empty() && is_task_pattern(&pkg);
+            let pattern_arg = pkg.starts_with('?') || pkg.starts_with('~');
+            // FNMATCH/REGEX fallback — for TASK args these stand in
+            // until the real TASK stage runs (or fails) below.
+            let mut pkgs = if !s1.is_empty() {
+                s1
+            } else {
+                let s3 = probe.packages_from_string_stage(&pkg, 3);
+                if !s3.is_empty() {
+                    s3
+                } else {
+                    probe.packages_from_string_stage(&pkg, 4)
+                }
+            };
+            pkgs.sort_unstable();
+            pkgs.dedup();
+            if task_arg || pattern_arg || (!pkgs.is_empty() && (!has_vertag || ver == "candidate"))
+            {
+                policy_needed = true;
+            }
+            argpkgs.push(ArgPkgs {
+                pkgpart: pkg,
+                ver,
+                ver_is_rel,
+                has_vertag,
+                pkgs,
+                task_arg,
+            });
+        }
+        let pb = if policy_needed {
+            Some(build_policy(&cache, &o.prefs))
+        } else {
+            None
+        };
+        // TASK stage against the real policy — only yields matches
+        // when the depcache built cleanly (BuildDepCache fails on pin
+        // errors); otherwise the FNMATCH/REGEX fallback stands.
+        if let Some(b) = &pb {
+            if b.depcache_ok {
+                let mut resolver = DepResolver::new(&cache, &cfg, &b.prefs);
+                resolver.task_ok = true;
+                resolver.policy_ok = b.policy_ok;
+                for a in argpkgs.iter_mut() {
+                    if !a.task_arg {
+                        continue;
+                    }
+                    let s2 = resolver.packages_from_string_stage(&a.pkgpart, 2);
+                    if !s2.is_empty() {
+                        let mut t = s2;
+                        t.sort_unstable();
+                        t.dedup();
+                        a.pkgs = t;
+                    }
+                }
+            }
+        }
+        for a in &argpkgs {
+            for &p in &a.pkgs {
+                let v = if !a.has_vertag {
+                    // FromPackage(CANDIDATE) → getCandidateVer →
+                    // GetPolicy; a null policy yields no version.
+                    match &pb {
+                        Some(b) if b.policy_ok => {
+                            let c = candidate_version(&cache, &b.prefs, p);
+                            (c != 0).then_some(c)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    match a.ver.as_str() {
+                        "installed" => {
+                            let c = cache.pkg_cur_ver(p);
+                            (c != 0).then_some(c)
+                        }
+                        "candidate" => match &pb {
+                            Some(b) if b.policy_ok => {
+                                let c = candidate_version(&cache, &b.prefs, p);
+                                (c != 0).then_some(c)
+                            }
+                            _ => None,
+                        },
+                        "newest" => {
+                            let c = cache.pkg_first_version(p);
+                            (c != 0).then_some(c)
+                        }
+                        _ => probe.version_match_find(p, &a.ver, a.ver_is_rel),
+                    }
+                };
+                if let Some(v) = v {
+                    vers.push((p, v));
+                }
             }
         }
     }
@@ -1358,16 +1510,11 @@ fn volatile_add_deb(world: &mut VolatileWorld, arg: &str, abs: &str, native: &st
 /// `GetAllPackagesAsPseudo` + `AddIfVolatile` for `show`: walk the
 /// positional args, registering volatile `.deb`/`.ddeb` files into
 /// `world` (upstream merges them into the cache before resolution).
-/// Returns `true` when an upstream error was already reported (the
-/// caller then fails like the cache-build error path).
-/// Returns `(world, fatal, had_error)`: `fatal` means a volatile
-/// record failed to parse (upstream aborts before resolution);
-/// `had_error` means an `_error->Error` was emitted, which still
-/// forces exit 100 even when packages are shown.
-fn volatile_scan_args(args: &[String], native: &str) -> (VolatileWorld, bool, bool) {
+/// Volatile-record failures queue `_error->Error` upstream-style and
+/// the pseudo package is simply skipped — resolution continues and
+/// the pending error decides the exit code later.
+fn volatile_scan_args(args: &[String], native: &str) -> VolatileWorld {
     let mut world = VolatileWorld::new();
-    let mut fatal = false;
-    let mut had_error = false;
     for arg in args {
         if !is_volatile_arg(arg) {
             continue;
@@ -1375,15 +1522,13 @@ fn volatile_scan_args(args: &[String], native: &str) -> (VolatileWorld, bool, bo
         if deb::file_exists(arg) {
             let ext = deb::fl_extension(arg);
             if ext != "deb" && ext != "ddeb" && ext != "changes" {
-                eprintln!("E: Unsupported file {arg} given on commandline");
-                had_error = true;
+                err::error(format!("Unsupported file {arg} given on commandline"));
                 continue;
             }
             if ext == "changes" {
                 // .changes expansion needs the Files:/Checksums
                 // machinery plus hash verification — not yet ported.
-                eprintln!("E: Unsupported file {arg} given on commandline");
-                had_error = true;
+                err::error(format!("Unsupported file {arg} given on commandline"));
                 continue;
             }
             let abs = deb::abs_path(arg).unwrap_or_else(|| arg.clone());
@@ -1392,16 +1537,20 @@ fn volatile_scan_args(args: &[String], native: &str) -> (VolatileWorld, bool, bo
                 // naming the already-registered (real)path; the arg
                 // still resolves only if its spelling matches a
                 // registered provide name.
-                eprintln!("W: Duplicate sources.list entry {}", existing.abs_path);
+                err::warning(format!(
+                    "Duplicate sources.list entry {}",
+                    existing.abs_path
+                ));
                 continue;
             }
             let errs = volatile_add_deb(&mut world, arg, &abs, native);
             if !errs.is_empty() {
                 for e in errs {
-                    eprintln!("E: {e}");
+                    err::error(e);
                 }
-                eprintln!("E: The package lists or status file could not be parsed or opened.");
-                fatal = true;
+                err::error(
+                    "The package lists or status file could not be parsed or opened.".to_string(),
+                );
             }
             continue;
         }
@@ -1422,19 +1571,20 @@ fn volatile_scan_args(args: &[String], native: &str) -> (VolatileWorld, bool, bo
                         if ext == "changes" {
                             // .changes expansion needs the Files:/
                             // Checksums machinery — not yet ported.
-                            eprintln!("E: Unsupported file {arg} given on commandline");
-                            had_error = true;
+                            err::error(format!("Unsupported file {arg} given on commandline"));
                         } else {
                             let abs = deb::abs_path(head).unwrap_or_else(|| head.to_string());
                             if !world.files.iter().any(|f| f.abs_path == abs) {
                                 let errs = volatile_add_deb(&mut world, head, &abs, native);
                                 let failed_add = !errs.is_empty();
                                 for e in errs {
-                                    eprintln!("E: {e}");
+                                    err::error(e);
                                 }
                                 if failed_add {
-                                    eprintln!("E: The package lists or status file could not be parsed or opened.");
-                                    fatal = true;
+                                    err::error(
+                                        "The package lists or status file could not be parsed or opened."
+                                            .to_string(),
+                                    );
                                 } else if let Some(&fi) = world.by_provide.get(head) {
                                     // FindPkg resolves the full
                                     // `file/release` spelling through
@@ -1450,11 +1600,10 @@ fn volatile_scan_args(args: &[String], native: &str) -> (VolatileWorld, bool, bo
             }
         }
         if !done {
-            eprintln!("E: Unsupported file {arg} given on commandline");
-            had_error = true;
+            err::error(format!("Unsupported file {arg} given on commandline"));
         }
     }
-    (world, fatal, had_error)
+    world
 }
 
 fn display_record_v1(
@@ -2521,97 +2670,107 @@ fn cmd_show(args: &[String]) -> ExitCode {
     // registered as volatile index files up front (upstream merges
     // them into the cache before name resolution).
     let native = cache.native_arch().to_string();
-    let (world, vol_fatal, vol_error) = volatile_scan_args(&o.pos, &native);
-    if vol_fatal {
-        return ExitCode::from(100);
+    let world = volatile_scan_args(&o.pos, &native);
+    // Upstream builds the policy lazily: GetDepCache runs up front
+    // only for CANDIDATE selection (!AllVersions) or volatile `.deb`
+    // args in ALL mode; `=candidate` vertags, TASK selectors and
+    // DisplayRecordV2 (Show::Version >= 2) reach GetPolicy/GetDepCache
+    // mid-run — pin files are read only then.
+    let depcache_needed = !all_versions || !world.files.is_empty();
+    let mut early_policy = depcache_needed;
+    if !early_policy {
+        let empty = sigmaos_apt_cache::preferences::Preferences::default();
+        let mut probe = DepResolver::new(&cache, &cfg, &empty);
+        probe.task_ok = false;
+        probe.policy_ok = false;
+        early_policy = o
+            .pos
+            .iter()
+            .any(|a| !is_volatile_arg(a) && probe.arg_touches_policy(a));
     }
-    // Upstream only builds the policy (reads pin files, applies
-    // APT::Default-Release) when the depcache is needed — CANDIDATE
-    // selection (!AllVersions) or volatile `.deb` args in ALL mode —
-    // or when DisplayRecordV2 runs (Show::Version >= 2). Plain
-    // `show pkg` in ALL mode never touches preferences.
-    let needs_policy = !all_versions || !world.files.is_empty() || show_ver >= 2;
-    let mut prefs = if needs_policy {
-        load_preferences(&o.prefs)
-    } else {
-        sigmaos_apt_cache::preferences::Preferences::default()
-    };
-    let mut defrel_done = false;
-    if !all_versions || !world.files.is_empty() {
-        // GetDepCache → BuildDepCache → BuildPolicy: any queued error
-        // (bad pin files included) leaves no depcache and ShowPackage
-        // bails before printing.
-        if !apply_default_release(&mut prefs, &cache) || err::pending_error() {
-            return dispatch_exit(false);
-        }
-        defrel_done = true;
-    } else if show_ver >= 2 {
-        // DisplayRecordV2's GetPolicy: the policy object survives pin
-        // errors, so records still print — but an invalid
-        // APT::Default-Release leaves GetPolicy null and the first
-        // record aborts the command.
-        if !apply_default_release(&mut prefs, &cache) {
-            return dispatch_exit(false);
-        }
-        defrel_done = true;
+    // Owned (not borrowed from a PolicyBuild) so a deferred
+    // DisplayRecordV2 build can replace it before the display
+    // resolver is created.
+    let mut prefs = sigmaos_apt_cache::preferences::Preferences::default();
+    let mut policy_ok = true;
+    let mut depcache_ok = false;
+    if early_policy {
+        let pb = build_policy(&cache, &o.prefs);
+        policy_ok = pb.policy_ok;
+        depcache_ok = pb.depcache_ok;
+        prefs = pb.prefs;
     }
-    // Upstream `BuildDepCache`→`BuildPolicy` fails on any pending
-    // `_error->Error`. Depcache is needed for CANDIDATE selection
-    // always, and for the volatile `.deb` branch in ALL mode — so an
-    // earlier "Unsupported file" error makes ShowPackage bail before
-    // printing anything (exit 100, no records) in those cases.
-    if vol_error && (!all_versions || !world.files.is_empty()) {
-        return ExitCode::from(100);
+    // GetDepCache → BuildDepCache → BuildPolicy: any queued error
+    // (bad pin files or volatile-record errors included) leaves no
+    // depcache and ShowPackage bails before printing.
+    if depcache_needed && !depcache_ok {
+        return dispatch_exit(false);
     }
-
-    let mut resolver = DepResolver::new(&cache, &cfg, &prefs);
 
     let mut items: Vec<ShowItem> = Vec::new();
     let mut virt: Vec<VirtItem> = Vec::new();
     // Depcache candidate overrides (SetCandidateVersion) keyed by
     // (package name, arch), accumulated in argument order.
     let mut cand: HashMap<(String, String), u32> = HashMap::new();
-    for arg in &o.pos {
-        if is_volatile_arg(arg) {
-            // ShowPackage volatile branch: FindPkg(arg) resolves the
-            // self-provide; each providing version becomes the
-            // package's candidate and joins the verset.
-            if let Some(&fi) = world.by_provide.get(arg.as_str()) {
-                let recs = world.files[fi].recs.clone();
-                for ri in recs {
-                    let rec = &world.recs[ri as usize];
-                    cand.insert((rec.name.clone(), rec.arch.clone()), ri);
-                    items.push(ShowItem::Volatile(ri));
+    {
+        let mut resolver = DepResolver::new(&cache, &cfg, &prefs);
+        resolver.task_ok = depcache_ok;
+        resolver.policy_ok = policy_ok;
+        for arg in &o.pos {
+            if is_volatile_arg(arg) {
+                // ShowPackage volatile branch: FindPkg(arg) resolves the
+                // self-provide; each providing version becomes the
+                // package's candidate and joins the verset.
+                if let Some(&fi) = world.by_provide.get(arg.as_str()) {
+                    let recs = world.files[fi].recs.clone();
+                    for ri in recs {
+                        let rec = &world.recs[ri as usize];
+                        cand.insert((rec.name.clone(), rec.arch.clone()), ri);
+                        items.push(ShowItem::Volatile(ri));
+                    }
                 }
+                continue;
             }
-            continue;
+            resolver.versions_from_arg_show(
+                &mut items,
+                &mut virt,
+                arg,
+                all_versions,
+                &world,
+                &mut cand,
+            );
         }
-        resolver.versions_from_arg_show(
-            &mut items,
-            &mut virt,
-            arg,
-            all_versions,
-            &world,
-            &mut cand,
-        );
     }
 
     if items.is_empty() && virt.is_empty() {
-        eprintln!("E: No packages found");
-        return ExitCode::from(100);
+        // `_error->Error` — queued so earlier policy errors dump first.
+        err::error("No packages found".to_string());
+        return dispatch_exit(false);
     }
     // verset empty + virtuals non-empty: upstream emits only an
     // _error->Notice("No packages found"), which is silent by default.
     // (Virtuals print after the version records — see below.)
 
-    // DisplayRecordV2 calls GetPolicy() per record — the first one
-    // builds the policy and validates APT::Default-Release. Only the
-    // validation matters here: the pin cannot affect output because
-    // candidate selection already ran (ALL mode needs no policy).
-    if !defrel_done && show_ver >= 2 && !items.is_empty() && check_default_release(&cache).is_err()
-    {
-        return dispatch_exit(false);
+    // DisplayRecordV2 calls GetPolicy() on the first printed record —
+    // the policy (and its pin files) is built only when there is
+    // something to display, and a null policy aborts the command.
+    if show_ver >= 2 && !items.is_empty() {
+        if !early_policy {
+            let pb = build_policy(&cache, &o.prefs);
+            if !pb.policy_ok {
+                return dispatch_exit(false);
+            }
+            prefs = pb.prefs;
+            policy_ok = pb.policy_ok;
+            depcache_ok = pb.depcache_ok;
+        } else if !policy_ok {
+            return dispatch_exit(false);
+        }
     }
+
+    let mut resolver = DepResolver::new(&cache, &cfg, &prefs);
+    resolver.task_ok = depcache_ok;
+    resolver.policy_ok = policy_ok;
 
     // Real package index for each (name, arch) key, for candidate
     // checks on volatile items.
@@ -2774,11 +2933,9 @@ fn cmd_show(args: &[String]) -> ExitCode {
     if out.flush().is_err() {
         return fail("failed writing output");
     }
-    // `_error->Error` was emitted (e.g. "Unsupported file") — upstream
-    // still shows the resolved packages but exits 100.
-    if vol_error {
-        return ExitCode::from(100);
-    }
+    // Queued `_error->Error`s (e.g. "Unsupported file") still let the
+    // resolved packages print; the pending error forces exit 100 in
+    // the dispatch tail.
     ExitCode::SUCCESS
 }
 
@@ -3289,16 +3446,17 @@ fn cmd_dumpavail(args: &[String]) -> ExitCode {
         Ok(v) => v,
         Err(code) => return code,
     };
-    let mut prefs = load_preferences(&o.prefs);
     let cache = match decode_pkgcache(&o.pkgcache, o.arch) {
         Ok(c) => c,
         Err(code) => return code,
     };
     // DumpAvail() calls BuildPolicy() explicitly — it fails when
     // policy construction queued an error (e.g. bad pin files).
-    if !apply_default_release(&mut prefs, &cache) || err::pending_error() {
+    let pb = build_policy(&cache, &o.prefs);
+    if !pb.depcache_ok {
         return dispatch_exit(false);
     }
+    let prefs = pb.prefs;
     let n = cache.package_count as usize;
     let mut vflist: Vec<Option<(u32, u64)>> = vec![None; n];
     for pkg in cache.all_pkgs() {
@@ -3463,24 +3621,6 @@ fn pkg_fullname(cache: &sigmaos_apt_cache::cache::Cache, pkg: u32) -> String {
     }
 }
 
-/// Resolve a `name` or `name:arch` query to a package index, mirroring
-/// apt's FindPkg: explicit arch selects that arch, otherwise the
-/// preferred (native) package.
-fn resolve_pkg(cache: &sigmaos_apt_cache::cache::Cache, query: &str) -> u32 {
-    let (name, arch) = match query.rsplit_once(':') {
-        Some((n, a)) if !a.is_empty() => (n, Some(a)),
-        _ => (query, None),
-    };
-    let grp = cache.find_grp(name);
-    if grp == 0 {
-        return 0;
-    }
-    match arch {
-        Some(a) => cache.grp_find_pkg(grp, a),
-        None => cache.grp_find_preferred_pkg(grp, true, &[], &[]),
-    }
-}
-
 /// `apt-cache showpkg <pkg> [<pkg>...]` — DumpPackage port: version
 /// table with index files, description languages, reverse deps,
 /// dependencies, provides, and reverse provides.
@@ -3497,111 +3637,140 @@ fn cmd_showpkg(args: &[String]) -> ExitCode {
         Ok(c) => c,
         Err(code) => return code,
     };
+    // PackageList::FromCommandLine resolves each arg via
+    // PackageFromString (PACKAGENAME → TASK → FNMATCH → REGEX). Only
+    // the TASK stage — and the unimplemented PATTERN stage — reaches
+    // GetDepCache, so pin files are read lazily: exact names never
+    // touch preferences at all.
+    let cfg = config::system_config();
+    let empty = sigmaos_apt_cache::preferences::Preferences::default();
+    let mut probe = DepResolver::new(&cache, &cfg, &empty);
+    probe.task_ok = false;
+    probe.policy_ok = false;
+    let mut need_policy = false;
     for name in &pos {
-        let pkg = resolve_pkg(&cache, name);
-        if pkg == 0 {
-            // apt's PackageList::FromCommandLine silently skips names
-            // that match nothing.
-            continue;
+        let s1 = probe.packages_from_string_stage(name, 1);
+        if (s1.is_empty() && is_task_pattern(name))
+            || name.starts_with('?')
+            || name.starts_with('~')
+        {
+            need_policy = true;
+            break;
         }
-        println!("Package: {}", pkg_fullname(&cache, pkg));
-        println!("Versions: ");
-        for ver in cache.pkg_versions(pkg) {
-            let vstr = cache.ver_str(ver).unwrap_or("");
-            if vstr.is_empty() {
-                continue;
-            }
-            print!("{vstr}");
-            for (pf, _off) in cache.ver_files(ver) {
-                print!(" ({})", cache.pf_file_name(pf).unwrap_or(""));
-            }
-            println!();
-            for desc in cache.ver_descs(ver) {
-                println!(
-                    " Description Language: {}",
-                    cache.desc_lang(desc).unwrap_or("")
-                );
-                for (pf, _off) in cache.desc_files(desc) {
+    }
+    let pb = if need_policy {
+        Some(build_policy(&cache, &o.prefs))
+    } else {
+        None
+    };
+    let fallback = sigmaos_apt_cache::preferences::Preferences::default();
+    let prefs = pb.as_ref().map_or(&fallback, |b| &b.prefs);
+    let mut resolver = DepResolver::new(&cache, &cfg, prefs);
+    resolver.task_ok = pb.as_ref().is_some_and(|b| b.depcache_ok);
+    resolver.policy_ok = pb.as_ref().is_none_or(|b| b.policy_ok);
+    for name in &pos {
+        // apt's PackageList::FromCommandLine silently skips names
+        // that match nothing.
+        for pkg in resolver.packages_from_string(name) {
+            println!("Package: {}", pkg_fullname(&cache, pkg));
+            println!("Versions: ");
+            for ver in cache.pkg_versions(pkg) {
+                let vstr = cache.ver_str(ver).unwrap_or("");
+                if vstr.is_empty() {
+                    continue;
+                }
+                print!("{vstr}");
+                for (pf, _off) in cache.ver_files(ver) {
+                    print!(" ({})", cache.pf_file_name(pf).unwrap_or(""));
+                }
+                println!();
+                for desc in cache.ver_descs(ver) {
                     println!(
-                        "                 File: {}",
-                        cache.pf_file_name(pf).unwrap_or("")
+                        " Description Language: {}",
+                        cache.desc_lang(desc).unwrap_or("")
+                    );
+                    for (pf, _off) in cache.desc_files(desc) {
+                        println!(
+                            "                 File: {}",
+                            cache.pf_file_name(pf).unwrap_or("")
+                        );
+                    }
+                    println!(
+                        "                  MD5: {}",
+                        cache.desc_md5(desc).unwrap_or("")
                     );
                 }
-                println!(
-                    "                  MD5: {}",
-                    cache.desc_md5(desc).unwrap_or("")
-                );
-            }
-            println!();
-        }
-        println!();
-        println!("Reverse Depends: ");
-        for (dep, dd) in cache.pkg_rev_deps(pkg) {
-            let parent_ver = cache.dep_parent_ver(dep);
-            let parent_pkg = if parent_ver != 0 {
-                cache.ver_parent_pkg(parent_ver)
-            } else {
-                0
-            };
-            let target_pkg = cache.dd_package(dd);
-            print!(
-                "  {},{}",
-                pkg_fullname(&cache, parent_pkg),
-                pkg_fullname(&cache, target_pkg)
-            );
-            if let Some(tv) = cache.dd_version(dd) {
-                println!(" {tv}");
-            } else {
                 println!();
             }
-        }
-        println!("Dependencies: ");
-        for ver in cache.pkg_versions(pkg) {
-            let vstr = cache.ver_str(ver).unwrap_or("");
-            if vstr.is_empty() {
-                continue;
-            }
-            print!("{vstr} - ");
-            for (_dep, dd) in cache.ver_deps(ver) {
-                print!(
-                    "{} ({} {}) ",
-                    pkg_fullname(&cache, cache.dd_package(dd)),
-                    cache.dd_compare_op(dd),
-                    cache.dd_version(dd).unwrap_or("(null)")
-                );
-            }
             println!();
-        }
-        println!("Provides: ");
-        for ver in cache.pkg_versions(pkg) {
-            let vstr = cache.ver_str(ver).unwrap_or("");
-            if vstr.is_empty() {
-                continue;
-            }
-            print!("{vstr} - ");
-            for prv in cache.ver_provides(ver) {
+            println!("Reverse Depends: ");
+            for (dep, dd) in cache.pkg_rev_deps(pkg) {
+                let parent_ver = cache.dep_parent_ver(dep);
+                let parent_pkg = if parent_ver != 0 {
+                    cache.ver_parent_pkg(parent_ver)
+                } else {
+                    0
+                };
+                let target_pkg = cache.dd_package(dd);
                 print!(
-                    "{} (= {}) ",
-                    pkg_fullname(&cache, cache.prv_parent_pkg(prv)),
+                    "  {},{}",
+                    pkg_fullname(&cache, parent_pkg),
+                    pkg_fullname(&cache, target_pkg)
+                );
+                if let Some(tv) = cache.dd_version(dd) {
+                    println!(" {tv}");
+                } else {
+                    println!();
+                }
+            }
+            println!("Dependencies: ");
+            for ver in cache.pkg_versions(pkg) {
+                let vstr = cache.ver_str(ver).unwrap_or("");
+                if vstr.is_empty() {
+                    continue;
+                }
+                print!("{vstr} - ");
+                for (_dep, dd) in cache.ver_deps(ver) {
+                    print!(
+                        "{} ({} {}) ",
+                        pkg_fullname(&cache, cache.dd_package(dd)),
+                        cache.dd_compare_op(dd),
+                        cache.dd_version(dd).unwrap_or("(null)")
+                    );
+                }
+                println!();
+            }
+            println!("Provides: ");
+            for ver in cache.pkg_versions(pkg) {
+                let vstr = cache.ver_str(ver).unwrap_or("");
+                if vstr.is_empty() {
+                    continue;
+                }
+                print!("{vstr} - ");
+                for prv in cache.ver_provides(ver) {
+                    print!(
+                        "{} (= {}) ",
+                        pkg_fullname(&cache, cache.prv_parent_pkg(prv)),
+                        cache.prv_provide_version(prv).unwrap_or("")
+                    );
+                }
+                println!();
+            }
+            println!("Reverse Provides: ");
+            for prv in cache.pkg_provides(pkg) {
+                let owner_ver = cache.prv_version(prv);
+                let owner_pkg = if owner_ver != 0 {
+                    cache.ver_parent_pkg(owner_ver)
+                } else {
+                    0
+                };
+                println!(
+                    "{} {} (= {})",
+                    pkg_fullname(&cache, owner_pkg),
+                    cache.ver_str(owner_ver).unwrap_or(""),
                     cache.prv_provide_version(prv).unwrap_or("")
                 );
             }
-            println!();
-        }
-        println!("Reverse Provides: ");
-        for prv in cache.pkg_provides(pkg) {
-            let owner_ver = cache.prv_version(prv);
-            let owner_pkg = if owner_ver != 0 {
-                cache.ver_parent_pkg(owner_ver)
-            } else {
-                0
-            };
-            println!(
-                "{} {} (= {})",
-                pkg_fullname(&cache, owner_pkg),
-                cache.ver_str(owner_ver).unwrap_or(""),
-                cache.prv_provide_version(prv).unwrap_or("")
-            );
         }
     }
     ExitCode::SUCCESS
@@ -4231,6 +4400,14 @@ struct DepResolver<'a> {
     prefs: &'a sigmaos_apt_cache::preferences::Preferences,
     /// Decompressed index files keyed by pkgfile index (TASK selector).
     index_files: std::collections::HashMap<u32, Option<std::rc::Rc<Vec<u8>>>>,
+    /// `GetDepCache()` would return non-null — gates the TASK stage
+    /// (`PackageFromTask` returns false when the depcache failed to
+    /// build, e.g. on pin-file errors).
+    task_ok: bool,
+    /// `GetPolicy()` would return non-null — gates candidate lookups
+    /// (`getCandidateVer` yields no version when the policy is null,
+    /// e.g. on an invalid `APT::Default-Release`).
+    policy_ok: bool,
 }
 
 impl<'a> DepResolver<'a> {
@@ -4244,14 +4421,25 @@ impl<'a> DepResolver<'a> {
             cfg,
             prefs,
             index_files: std::collections::HashMap::new(),
+            task_ok: true,
+            policy_ok: true,
         }
+    }
+
+    /// `getCandidateVer` gated on `GetPolicy()` — returns 0 (the
+    /// upstream empty `VerIterator`) when the policy is null.
+    fn cand_ver(&self, pkg: u32) -> u32 {
+        if !self.policy_ok {
+            return 0;
+        }
+        get_candidate_ver(self.cache, self.prefs, pkg)
     }
 
     /// `VersionContainerInterface::FromPackage` with the CANDIDATE
     /// selector used by ShowDepends — inserts the candidate version,
     /// or records the package as virtual when it has none.
     fn insert_candidate(&mut self, out: &mut DepQuery, pkg: u32) {
-        let v = get_candidate_ver(self.cache, self.prefs, pkg);
+        let v = self.cand_ver(pkg);
         if v == 0 {
             out.virtuals.insert(pkg);
         } else {
@@ -4276,6 +4464,11 @@ impl<'a> DepResolver<'a> {
     /// version record matches `^Task:.*[, ]NAME([, ]|$)` (REG_NEWLINE,
     /// case-sensitive). `pattern` already has the `^` suffix stripped.
     fn packages_from_task(&mut self, pattern: &str, arch: &str) -> Vec<u32> {
+        // PackageFromTask bails when GetDepCache() is null — before
+        // the regexp is even compiled.
+        if !self.task_ok {
+            return Vec::new();
+        }
         let re = format!("^Task:.*[, ]{pattern}([, ]|$)");
         let mut out = Vec::new();
         for grp in self.cache.all_groups() {
@@ -4283,7 +4476,7 @@ impl<'a> DepResolver<'a> {
             if pkg == 0 {
                 continue;
             }
-            let ver = get_candidate_ver(self.cache, self.prefs, pkg);
+            let ver = self.cand_ver(pkg);
             if ver == 0 {
                 continue;
             }
@@ -4428,6 +4621,43 @@ impl<'a> DepResolver<'a> {
         }
     }
 
+    /// Would resolving `arg` (a `name[=ver|/rel|…]` selector) reach a
+    /// code path that builds the policy upstream? True when the arg
+    /// reaches the TASK stage (GetDepCache), when a `=candidate`
+    /// vertag resolves at least one package (getCandidateVer →
+    /// GetPolicy), or when it starts with `?`/`~` (PackageFromPattern
+    /// builds the depcache before reporting no match). Used by `show`
+    /// in ALL mode to decide whether pin files are read at all.
+    /// Call on a resolver with `task_ok == false`.
+    fn arg_touches_policy(&mut self, arg: &str) -> bool {
+        let mut pkg = arg.to_string();
+        let mut ver = String::new();
+        let mut has_vertag = false;
+        if let Some(pos) = pkg.rfind(['/', '=']) {
+            ver = pkg[pos + 1..].to_string();
+            pkg.truncate(pos);
+            has_vertag = true;
+        }
+        let s1 = self.packages_from_string_stage(&pkg, 1);
+        if s1.is_empty() && is_task_pattern(&pkg) {
+            return true;
+        }
+        if pkg.starts_with('?') || pkg.starts_with('~') {
+            return true;
+        }
+        if has_vertag && ver == "candidate" {
+            if !s1.is_empty() {
+                return true;
+            }
+            let s3 = self.packages_from_string_stage(&pkg, 3);
+            if !s3.is_empty() {
+                return true;
+            }
+            return !self.packages_from_string_stage(&pkg, 4).is_empty();
+        }
+        false
+    }
+
     /// `pkgVersionMatch::MatchVer` — case-insensitive prefix/equality.
     fn match_ver(&self, text: Option<&str>, pat: &str, prefix: bool) -> bool {
         let Some(text) = text else {
@@ -4540,7 +4770,7 @@ impl<'a> DepResolver<'a> {
                     (c != 0).then_some(c)
                 }
                 "candidate" => {
-                    let c = get_candidate_ver(self.cache, self.prefs, p);
+                    let c = self.cand_ver(p);
                     (c != 0).then_some(c)
                 }
                 "newest" => {
@@ -5231,17 +5461,20 @@ fn cmd_search(args: &[String]) -> ExitCode {
         Ok(v) => v,
         Err(code) => return code,
     };
-    let mut prefs = load_preferences(&o.prefs);
     let cache = match decode_pkgcache(&o.pkgcache, o.arch) {
         Ok(c) => c,
         Err(code) => return code,
     };
-    // Search() builds the policy (GetPolicy) before the pattern
-    // check; after compiling the patterns it bails on any pending
-    // error — bad pin files included — printing nothing.
-    if !apply_default_release(&mut prefs, &cache) {
+    // Search() builds the policy (GetDepCache + GetPolicy) before the
+    // pattern check; a null policy (pending error at ctor time or an
+    // invalid APT::Default-Release) aborts immediately. After
+    // compiling the patterns it bails on any pending error — bad pin
+    // files included — printing nothing.
+    let pb = build_policy(&cache, &o.prefs);
+    if !pb.policy_ok {
         return dispatch_exit(false);
     }
+    let prefs = pb.prefs;
     if o.pos.is_empty() {
         err::error("You must give at least one search pattern".to_string());
         return dispatch_exit(false);
@@ -5442,16 +5675,17 @@ fn cmd_dep_query(args: &[String], reverse: bool) -> ExitCode {
         Ok(v) => v,
         Err(code) => return code,
     };
-    let mut prefs = load_preferences(&o.prefs);
     let cache = match decode_pkgcache(&o.pkgcache, o.arch) {
         Ok(c) => c,
         Err(code) => return code,
     };
     // ShowDepends always builds the depcache (→ policy) up front;
     // BuildDepCache fails when policy construction queued an error.
-    if !apply_default_release(&mut prefs, &cache) || err::pending_error() {
+    let pb = build_policy(&cache, &o.prefs);
+    if !pb.depcache_ok {
         return dispatch_exit(false);
     }
+    let prefs = pb.prefs;
     let cfg = config::system_config();
     let mut resolver = DepResolver::new(&cache, &cfg, &prefs);
     let mut query = DepQuery::default();
@@ -5459,8 +5693,9 @@ fn cmd_dep_query(args: &[String], reverse: bool) -> ExitCode {
         resolver.versions_from_arg(&mut query, arg, false);
     }
     if query.vers.is_empty() && query.virtuals.is_empty() {
-        eprintln!("E: No packages found");
-        return ExitCode::from(100);
+        // `_error->Error` — queued so earlier policy errors dump first.
+        err::error("No packages found".to_string());
+        return dispatch_exit(false);
     }
 
     let recurse = cfg.find_b("APT::Cache::RecurseDepends", false);
