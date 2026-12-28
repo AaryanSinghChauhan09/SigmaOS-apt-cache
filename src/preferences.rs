@@ -761,17 +761,8 @@ fn volatile_release_match(rm: &ReleaseMatch) -> bool {
     if rm.all {
         return true;
     }
-    if rm.ver.is_none()
-        && rm.origin.is_none()
-        && rm.archive.is_none()
-        && rm.codename.is_none()
-        && rm.label.is_none()
-        && rm.simple.is_none()
-        && rm.component.is_none()
-        && rm.arch.is_none()
-    {
-        return false;
-    }
+    // No ReleaseFile: an empty condition set matches vacuously
+    // (upstream FileMatch(PkgFile) `else if` branch falls through).
     if rm.ver.is_some() || rm.origin.is_some() || rm.codename.is_some() || rm.label.is_some() {
         return false;
     }
@@ -850,6 +841,13 @@ fn version_string_match(pattern: &str, prefix: bool, text: Option<&str>) -> bool
 /// when it starts with a digit); `k=v` fragments are comma-separated.
 fn parse_release(data: &str) -> ReleaseMatch {
     let mut m = ReleaseMatch::default();
+    // pkgVersionMatch returns early on empty data, leaving every
+    // condition unset — distinct from `*` (MatchAll) and from any
+    // parsed field. This is what makes `pkg/` match only versions
+    // reachable through files without a ReleaseFile (dpkg status).
+    if data.is_empty() {
+        return m;
+    }
     if data == "*" {
         m.all = true;
         return m;
@@ -1012,21 +1010,21 @@ fn file_match(cache: &Cache, pin: &Pin, pf: u32) -> bool {
     };
     let rls = cache.pf_release(pf);
     if rm.all {
-        // `release *` carries no component/arch conditions — match.
         return true;
     }
-    if rm.ver.is_none()
+    let all_empty = rm.ver.is_none()
         && rm.origin.is_none()
         && rm.archive.is_none()
         && rm.codename.is_none()
         && rm.label.is_none()
         && rm.component.is_none()
         && rm.arch.is_none()
-        && rm.simple.is_none()
-    {
-        return false;
-    }
+        && rm.simple.is_none();
     if rls != 0 {
+        // FileMatch(RlsFile): an empty condition set matches nothing.
+        if all_empty {
+            return false;
+        }
         if let Some((pat, prefix)) = &rm.ver {
             let v = cache.rls_version(rls);
             if !match_ver(v, pat, *prefix) && !expression_matches(pat, v) {
@@ -1088,15 +1086,9 @@ fn file_match(cache: &Cache, pin: &Pin, pf: u32) -> bool {
             return false;
         }
     }
-    // A release pin with no conditions at all matches nothing.
-    !(rm.ver.is_none()
-        && rm.origin.is_none()
-        && rm.archive.is_none()
-        && rm.codename.is_none()
-        && rm.label.is_none()
-        && rm.simple.is_none()
-        && rm.component.is_none()
-        && rm.arch.is_none())
+    // With a ReleaseFile, all-empty already returned false above; with
+    // none (dpkg status), upstream FileMatch(PkgFile) matches vacuously.
+    true
 }
 
 /// Does a version-level pin apply to this version? First the package
@@ -1247,5 +1239,42 @@ mod tests {
             } if name == "libc6" && arch.as_deref() == Some("amd64")
         ));
         assert!(matches!(p.ver_pins[1].spec, PkgSpec::Source { .. }));
+    }
+
+    #[test]
+    fn empty_release_data_leaves_all_conditions_unset() {
+        // Arrange + Act: `pkg/` selectors reach pkgVersionMatch("")
+        // which early-returns — no condition may be set (unlike `*`,
+        // which sets MatchAll, or a bare spec, which sets `simple`).
+        let rm = parse_release("");
+        // Assert
+        assert!(!rm.all);
+        assert!(
+            rm.ver.is_none()
+                && rm.origin.is_none()
+                && rm.archive.is_none()
+                && rm.codename.is_none()
+                && rm.label.is_none()
+                && rm.simple.is_none()
+                && rm.component.is_none()
+                && rm.arch.is_none()
+        );
+    }
+
+    #[test]
+    fn volatile_release_match_empty_conditions_match_vacuously() {
+        // Arrange: a PackageFile without a ReleaseFile (volatile .deb,
+        // dpkg status) falls through upstream FileMatch(PkgFile) —
+        // an empty condition set matches, `*` matches, real conditions
+        // still apply against Component `local-deb`.
+        let empty = parse_release("");
+        let star = parse_release("*");
+        let local = parse_release("local-deb");
+        let foreign = parse_release("now");
+        // Act + Assert
+        assert!(volatile_release_match(&empty));
+        assert!(volatile_release_match(&star));
+        assert!(volatile_release_match(&local));
+        assert!(!volatile_release_match(&foreign));
     }
 }
