@@ -39,7 +39,13 @@ sigmaos-apt-cache showauto                 # auto-installed package names
 sigmaos-apt-cache search <ere> [...]       # regex search over names + long
                                            # descriptions (apt Search port:
                                            # translated descs, provider
-                                           # inheritance, DescFile ordering)
+                                           # inheritance, DescFile ordering;
+                                           # -f/--full prints full records)
+sigmaos-apt-cache dumpavail                # dump available package records
+sigmaos-apt-cache show <pkg.deb|pkg.changes>  # volatile .deb/.changes records
+                                           # merged into show output
+sigmaos-apt-cache gencaches                # regenerate pkgcache.bin/
+                                           # srcpkgcache.bin from indexes
 # policy honors apt_preferences pins (/etc/apt/preferences*);
 # override with --preferences FILE or disable with --no-preferences
 # origins resolve via sources.list parsing; --sources DIR overrides /etc/apt
@@ -84,7 +90,7 @@ verification) are tracked in `STATUS.md` "Debian-track readiness".
 
 ## What's next
 
-- Declared next milestone: Hardware and runtime integration
+- Declared next milestone: dep-graph traversal (apt-get-style install simulation); Debian-track release gates (signed .deb publish, installed-system verification)
 - Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
 - Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
 

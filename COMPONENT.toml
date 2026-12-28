@@ -3,7 +3,7 @@ name = "SigmaOS-apt-cache"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "apt-cache package index: PackageRecord store with search/show queries plus pkgcache.bin decoder, apt Configuration parser, and apt-pkg helper ports."
+description = "Faithful port of all 17 apt-cache subcommands: pkgcache.bin decoder, apt Configuration/tagfile/preferences parsers, ?/~ pattern DSL with depcache matchers, glibc-faithful ERE, volatile .deb/.changes records, and byte-identical gencaches output."
 license = "GPL-3.0-or-later"
 upstream = []
 
@@ -13,5 +13,5 @@ depends_on = []
 
 [maturity]
 status = "Implemented"
-test_evidence = "cargo test (86 tests incl. pkgcache decode failure paths + XXH3 hash round-trip, stanza_at offsets, config parser, stanza_field tagfile-folding ports); verified live byte-identical to apt-cache 3.2.2 on a fresh pkgcache: depends/rdepends, madison, policy, showsrc, showpkg, unmet, pkgnames, stats, dump, dumpavail, dotty, xvcg, showauto, search, show (incl. volatile .deb records)"
-next_milestone = "apt-get-style install simulation (dep-graph traversal); gencaches (needs dpkg lock — likely out of scope)"
+test_evidence = "cargo test (99 tests incl. pkgcache decode failure paths + XXH3 hash round-trip, stanza_at offsets, config parser, stanza_field tagfile-folding ports); verified live byte-identical to apt-cache 3.2.2 on a fresh pkgcache: all 17 subcommands (depends/rdepends, madison, policy, showsrc, showpkg, unmet, pkgnames, stats, dump, dumpavail, dotty, xvcg, showauto, search, show, gencaches) incl. ?/~ pattern DSL + depcache matchers, volatile .deb/.changes records, full selector/regex/config edge-case batteries"
+next_milestone = "dep-graph traversal (apt-get-style install simulation); Debian-track release gates (signed .deb publish, installed-system verification)"

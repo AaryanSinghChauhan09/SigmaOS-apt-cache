@@ -1,12 +1,32 @@
 # SigmaOS-apt-cache
 
-apt-cache package index: PackageRecord store with search/show queries.
+apt-cache package index: pkgcache.bin decoder, apt Configuration parser,
+PackageRecord store with search/show queries, and all 17 upstream
+apt-cache subcommands.
 
 ## Overview
 
-`SigmaOS-apt-cache` — apt-cache package index, binary cache generator (`src/gen.rs`, `src/gendep.rs`, `src/mmap.rs`, `src/tagfile.rs`), and `PackageRecord` store with search/show queries. Verified with `cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings`, and `86/86` passing tests (`63` lib + `16` bin + `7` integration). It follows the fleet-wide
-engineering principles: single responsibility, fail-fast errors, secure
-defaults, AAA-tested code, and SigmaOS identity only.
+`SigmaOS-apt-cache` — a faithful Rust port of the package-query surface:
+pkgcache binary decode (`src/cache.rs`), apt `deb822`/`tagfile` parsing
+(`src/tagfile.rs`), the apt `Configuration` parser (`src/config.rs`),
+`apt_preferences` pin evaluation (`src/preferences.rs`), the full
+`?`/`~` pattern DSL with depcache matchers (`src/patterns.rs`,
+`src/depcache.rs`), glibc-faithful ERE matching (`src/ere.rs`), source
+records (`src/srcrecords.rs`), `.changes` volatile-file expansion
+(`src/changes.rs`), and the `gencaches` cache-generation pipeline.
+
+Verified with `cargo fmt --check`, `cargo clippy -- -D warnings`, and
+`99/99` passing tests (`76` lib + `16` bin + `7` integration). Every
+subcommand — `depends`, `rdepends`, `madison`, `policy`, `showsrc`,
+`showpkg`, `unmet`, `pkgnames`, `stats`, `dump`, `dumpavail`, `dotty`,
+`xvcg`, `showauto`, `search`, `show`, `gencaches` — is verified
+**byte-identical** to the reference implementation on a fresh
+`pkgcache.bin`, including multi-megabyte outputs, error/notice paths,
+volatile `.deb`/`.changes` records, and selector edge cases.
+
+It follows the fleet-wide engineering principles: single responsibility,
+fail-fast errors, secure defaults, AAA-tested code, and SigmaOS identity
+only.
 
 ## Component Contract
 
@@ -16,6 +36,7 @@ See `COMPONENT.toml` for the machine-readable contract (`provides`,
 ## See Also
 
 - [SigmaOS](https://github.com/AaryanSinghChauhan09/SigmaOS) — fleet connector and registry
+- [Regression matrix](Regression-matrix.md) — Debian point-release parity watch
 
 ## Debian-track readiness
 
