@@ -21,13 +21,17 @@ pub mod ere;
 /// `contrib/error.cc` — the `GlobalError` message queue.
 pub mod err;
 pub mod gen;
+pub mod gencache;
 pub mod gendep;
+pub mod genfile;
+pub mod gensrc;
 pub mod genutil;
 /// APT package-list index loading (`Packages` files, incl. compressed).
 pub mod lists;
 pub mod mmap;
 /// apt-pkg helper ports: fnmatch, arch specs, language/variant lists.
 pub mod preferences;
+pub mod progress;
 pub mod sources;
 pub mod srcrecords;
 pub mod tagfile;

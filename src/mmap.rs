@@ -58,6 +58,23 @@ impl DynamicMmap {
         &mut self.data
     }
 
+    /// Adopt an existing cache-file image (`loadBackMMapFromFile`):
+    /// `iSize` becomes the file size and `UsePools` reads the pool
+    /// table out of the header image at `pools_offset`.
+    pub fn from_image(data: Vec<u8>, pools_offset: usize) -> Self {
+        let mut pools = [Pool::default(); POOL_COUNT];
+        if data.len() >= pools_offset + POOL_COUNT * 24 {
+            for (i, p) in pools.iter_mut().enumerate() {
+                let o = pools_offset + i * 24;
+                p.item_size = u64::from_le_bytes(data[o..o + 8].try_into().unwrap());
+                p.start = u64::from_le_bytes(data[o + 8..o + 16].try_into().unwrap());
+                p.count = u64::from_le_bytes(data[o + 16..o + 24].try_into().unwrap());
+            }
+        }
+        let isize = data.len() as u64;
+        Self { data, isize, pools }
+    }
+
     /// `DynamicMMap::Pools` snapshot for the header.
     #[inline]
     pub fn pools(&self) -> &[Pool; POOL_COUNT] {

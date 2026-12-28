@@ -12,10 +12,9 @@ use std::collections::BTreeMap;
 use std::io::Read;
 
 use crate::config::Config;
-use crate::err;
 use crate::gen::{Gen, ListParser};
-use crate::genutil;
 use crate::gendep::{DebListParser, Kind};
+use crate::genutil;
 use crate::tagfile::TagFile;
 
 // ---------------------------------------------------------------------------
@@ -127,10 +126,7 @@ impl IndexTarget {
         }
         if key == OptKey::ExistingFilename {
             let filename = self.option(OptKey::Filename, cfg);
-            for t in crate::config::vectorize(
-                &self.option(OptKey::CompressionTypes, cfg),
-                ' ',
-            ) {
+            for t in crate::config::vectorize(&self.option(OptKey::CompressionTypes, cfg), ' ') {
                 if t.is_empty() {
                     continue;
                 }
@@ -163,11 +159,8 @@ impl IndexTarget {
         format = crate::config::subst_var(&format, "$(SHORTDESC)", &self.short_desc);
         format = crate::config::subst_var(&format, "$(DESCRIPTION)", &self.description);
         format = crate::config::subst_var(&format, "$(URI)", &self.uri);
-        format = crate::config::subst_var(
-            &format,
-            "$(FILENAME)",
-            &self.option(OptKey::Filename, cfg),
-        );
+        format =
+            crate::config::subst_var(&format, "$(FILENAME)", &self.option(OptKey::Filename, cfg));
         format
     }
 }
@@ -227,8 +220,8 @@ pub fn compressors(cfg: &Config) -> Vec<Compressor> {
             continue;
         }
         out.push(Compressor {
-            name,
             extension: format!(".{name}"),
+            name,
         });
     }
     out
@@ -251,10 +244,7 @@ fn cnd_set_compressor_defaults(cfg: &mut Config) {
         }
         if !cfg.exists("APT::Compressor::lzma::UncompressArg") {
             cfg.set("APT::Compressor::lzma::UncompressArg::", "--format=lzma");
-            cfg.set(
-                "APT::Compressor::lzma::UncompressArg::",
-                "-d",
-            );
+            cfg.set("APT::Compressor::lzma::UncompressArg::", "-d");
         }
     } else {
         cfg.cnd_set("Dir::Bin::lzma", "/usr/bin/lzma");
@@ -316,10 +306,10 @@ pub fn compression_types(cfg: &Config) -> Vec<String> {
     // "uncompressed" is appended unless Dir::Bin::uncompressed is set
     // and missing.
     let uncompr = c.find("Dir::Bin::uncompressed", "");
-    if uncompr.is_empty() || genutil::file_exists(&uncompr) {
-        if !types.iter().any(|t| t == "uncompressed") {
-            types.push("uncompressed".into());
-        }
+    if (uncompr.is_empty() || genutil::file_exists(&uncompr))
+        && !types.iter().any(|t| t == "uncompressed")
+    {
+        types.push("uncompressed".into());
     }
     types
 }
@@ -328,9 +318,7 @@ pub fn compression_types(cfg: &Config) -> Vec<String> {
 /// Returns the decompressed bytes. The caller records the *on-disk*
 /// file size/mtime separately (`FileFd::FileSize`).
 pub fn decompress_file(path: &str, cfg: &Config) -> Result<Vec<u8>, String> {
-    let raw = std::fs::read(path).map_err(|e| {
-        format!("Problem opening {path}: {e}")
-    })?;
+    let raw = std::fs::read(path).map_err(|e| format!("Problem opening {path}: {e}"))?;
     // Extension selection: last '.' of the *whole* path string, with
     // the ".new"/".bak" second-chance rule.
     let mut ext = String::new();
@@ -350,7 +338,9 @@ pub fn decompress_file(path: &str, cfg: &Config) -> Result<Vec<u8>, String> {
         comp = comps.iter().find(|c| c.name == ".");
     }
     let Some(comp) = comp else {
-        return Err(format!("Can't find a match for specified compressor mode for file {path}"));
+        return Err(format!(
+            "Can't find a match for specified compressor mode for file {path}"
+        ));
     };
     match comp.name.as_str() {
         "." => Ok(raw),
@@ -383,9 +373,7 @@ pub fn decompress_file(path: &str, cfg: &Config) -> Result<Vec<u8>, String> {
             Ok(out)
         }
         "zstd" => {
-            let mut out = Vec::new();
-            zstd::stream::decode_all(&raw[..], usize::MAX)
-                .map(|d| out = d)
+            let out = zstd::stream::decode_all(&raw[..])
                 .map_err(|e| format!("Problem opening {path}: {e}"))?;
             Ok(out)
         }
@@ -515,10 +503,9 @@ impl IndexFile {
                 if genutil::file_exists(&s) {
                     return s;
                 }
-                for t in crate::config::vectorize(
-                    &target.option(OptKey::CompressionTypes, cfg),
-                    ' ',
-                ) {
+                for t in
+                    crate::config::vectorize(&target.option(OptKey::CompressionTypes, cfg), ' ')
+                {
                     let p = format!("{s}.{t}");
                     if genutil::file_exists(&p) {
                         return p;
@@ -544,19 +531,26 @@ impl IndexFile {
         }
     }
 
-    /// `GetArchitecture()`.
+    /// `GetArchitecture()` — `debTranslationsIndex`, `debStatusIndex`,
+    /// `debDebPkgFileIndex`, and `debStringPackageIndex` all return ""
+    /// upstream (only `debDscFileIndex` returns "source" among real
+    /// files; target files return the target's ARCHITECTURE option).
     pub fn architecture(&self, cfg: &Config) -> String {
-        match self {
-            IndexFile::Target { target, .. } => target.option(OptKey::Architecture, cfg),
-            IndexFile::Real { kind, .. } => match kind {
-                IndexKind::DscFile => "source".into(),
-                _ => String::new(),
+        match self.kind() {
+            IndexKind::Translations
+            | IndexKind::Status
+            | IndexKind::DebPkgFile
+            | IndexKind::StringPackage => String::new(),
+            IndexKind::DscFile => "source".into(),
+            _ => match self {
+                IndexFile::Target { target, .. } => target.option(OptKey::Architecture, cfg),
+                IndexFile::Real { .. } => String::new(),
             },
         }
     }
 
     /// `GetProgressDescription()` / `Describe()`.
-    pub fn progress_description(&self, cfg: &Config) -> String {
+    pub fn progress_description(&self, _cfg: &Config) -> String {
         match self {
             IndexFile::Target { target, .. } => target.description.clone(),
             IndexFile::Real { file, .. } => file.clone(),
@@ -578,7 +572,11 @@ impl IndexFile {
     }
 
     /// `Exists()` — target files honor SHADOWED; real files stat.
+    /// `debStatusIndex::Exists` is unconditionally true upstream.
     pub fn exists(&self, cfg: &Config) -> bool {
+        if self.kind() == IndexKind::Status {
+            return true;
+        }
         match self {
             IndexFile::Target { target, .. } => {
                 if target.option_bool(OptKey::Shadowed, cfg) {
@@ -590,34 +588,36 @@ impl IndexFile {
         }
     }
 
-    /// `HasPackages()`.
-    pub fn has_packages(&self) -> bool {
+    /// `HasPackages()` — Translations is `Exists()` upstream.
+    pub fn has_packages(&self, cfg: &Config) -> bool {
         match self.kind() {
             IndexKind::Sources | IndexKind::DscFile => false,
-            IndexKind::Translations => self.exists_cached(),
+            IndexKind::Translations => self.exists(cfg),
             _ => true,
         }
     }
 
-    fn exists_cached(&self) -> bool {
-        // Translations::HasPackages == Exists() — resolved by caller
-        // with cfg; see has_packages_cfg.
-        true
-    }
-
-    /// `Size()` — target files open via FileFd::Extension and take
-    /// FileSize() (on-disk size); real files stat directly. Errors are
+    /// `Size()` — target files take `FileFd::Size()` (on-disk size)
+    /// when the file opens; real files stat directly. Errors are
     /// suppressed upstream (PushToStack/RevertToStack).
     pub fn size(&self, cfg: &Config) -> u64 {
+        let name = self.index_file_name(cfg);
         match self {
+            // Real files stat directly (a `.deb`'s FileSize is its own
+            // archive size — upstream comments "file size != content
+            // size" in FindInCache for the same reason).
+            IndexFile::Real { .. } => genutil::file_stat(&name).map(|s| s.0).unwrap_or(0),
+            // Target files take FileFd::Size() when the file opens —
+            // open failure reports 0 without decoding the index.
             IndexFile::Target { .. } => {
-                let name = self.index_file_name(cfg);
+                if !genutil::file_exists(&name) {
+                    return 0;
+                }
                 match open_list_file(&name, cfg) {
                     Ok(o) => o.file_size,
                     Err(_) => 0,
                 }
             }
-            IndexFile::Real { file, .. } => genutil::file_stat(file).map(|s| s.0).unwrap_or(0),
         }
     }
 
@@ -641,26 +641,64 @@ impl IndexFile {
         }
     }
 
-    /// `OpenListFile` + `CreateListParser` — produces the stanza
-    /// parser for Merge. Mirrors the PushToStack/PendingError/
-    /// MergeWithStack dance: construction-time errors leave a queued
-    /// message but return None → Merge treats it as success.
-    pub fn create_list_parser(
-        &self,
-        cfg: &Config,
-    ) -> Result<Option<Box<dyn ListParser + '_>>, String> {
+    /// `OpenListFile` — resolves what `pkgTagFile` will parse.
+    /// `debSourcesIndex` never opens; `debTranslationsIndex` succeeds
+    /// unopened when the file is missing; `debDebPkgFileIndex` runs
+    /// `GetContent` (control-member extraction) and reports failure
+    /// through the error queue like upstream.
+    fn open_content(&self, cfg: &Config) -> Result<Option<OpenedIndex>, String> {
         let name = self.index_file_name(cfg);
-        // debSourcesIndex::OpenListFile is a no-op success and
-        // CreateListParser returns nullptr → "no parser".
-        if self.kind() == IndexKind::Sources {
-            return Ok(None);
+        match self.kind() {
+            IndexKind::Sources => Ok(None),
+            IndexKind::Translations if !genutil::file_exists(&name) => Ok(None),
+            IndexKind::DebPkgFile => {
+                let (file_size, _mtime) = genutil::file_stat(&name).unwrap_or((0, 0));
+                match crate::deb::deb_record(&name, file_size) {
+                    crate::deb::DebRecord::Ok(data) => Ok(Some(OpenedIndex {
+                        // Upstream `Size()`/`ModificationTime()` come
+                        // from the synthesized temp FileFd — the
+                        // content length stands in for it.
+                        file_size: data.len() as u64,
+                        mtime: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0),
+                        data,
+                    })),
+                    crate::deb::DebRecord::Err(errs) => {
+                        for e in errs {
+                            crate::err::error(e);
+                        }
+                        Err(String::new())
+                    }
+                }
+            }
+            _ => match open_list_file(&name, cfg) {
+                Ok(o) => Ok(Some(o)),
+                // `OpenListFile` → `_error->Error("Problem opening %s")`.
+                Err(_) => {
+                    crate::err::error(format!("Problem opening {name}"));
+                    Err(String::new())
+                }
+            },
         }
-        // debTranslationsIndex::OpenListFile: missing file → success
-        // with unopened Pkg → CreateListParser nullptr.
-        if self.kind() == IndexKind::Translations && !genutil::file_exists(&name) {
-            return Ok(None);
-        }
-        let opened = open_list_file(&name, cfg)?;
+    }
+
+    /// `pkgDebianIndexFile::Merge` — open, parse, SelectFile, store
+    /// IMS, MergeList.
+    pub fn merge(&self, gen: &mut Gen, cfg: &Config) -> Result<(), String> {
+        let name = self.index_file_name(cfg);
+        // OpenListFile
+        let opened = self.open_content(cfg)?;
+        let Some(opened) = opened else {
+            // Unopened Pkg → CreateListParser nullptr → upstream
+            // returns true unless a pending error was queued.
+            if !crate::err::pending_error() {
+                return Ok(());
+            }
+            return Err(String::new());
+        };
+        // CreateListParser (with the upstream error dance)
         let kind = match self.kind() {
             IndexKind::Status => Kind::Status,
             IndexKind::Translations => Kind::Translations,
@@ -671,7 +709,7 @@ impl IndexFile {
             IndexFile::Real { file, .. } if self.kind() == IndexKind::DebPkgFile => file.clone(),
             _ => String::new(),
         };
-        let parser: Box<dyn ListParser + '_> = match self.kind() {
+        let mut parser: Box<dyn ListParser + '_> = match self.kind() {
             IndexKind::DebPkgFile => Box::new(DebListParser::with_deb_file(
                 opened.data,
                 cfg,
@@ -680,59 +718,69 @@ impl IndexFile {
             )),
             _ => Box::new(DebListParser::new(opened.data, cfg, kind)),
         };
-        Ok(Some(parser))
-    }
-
-    /// `pkgDebianIndexFile::Merge` — open, parse, SelectFile, store
-    /// IMS, MergeList. `opened` must be the same file `create_list_parser`
-    /// consumed; we reopen here to keep the upstream two-phase shape
-    /// (OpenListFile happens before parser creation upstream too — the
-    /// FileFd stays open for FileSize/mtime afterwards).
-    pub fn merge(&self, gen: &mut Gen, cfg: &Config) -> Result<(), String> {
-        let name = self.index_file_name(cfg);
-        // OpenListFile
-        let opened = match self.kind() {
-            IndexKind::Sources => None,
-            IndexKind::Translations if !genutil::file_exists(&name) => None,
-            _ => Some(open_list_file(&name, cfg)?),
-        };
-        // CreateListParser (with the upstream error dance)
-        let parser = self.create_list_parser(cfg)?;
-        let Some(mut parser) = parser else {
-            // Parser==nullptr && no error → return true early.
-            if !crate::err::pending_error() {
-                return Ok(());
-            }
+        if crate::err::pending_error() {
             return Err(String::new());
-        };
-        // Prog->SubProgress(0, desc) — progress handled by caller.
+        }
+        // Prog->SubProgress(0, GetProgressDescription()).
+        crate::progress::sub_progress(0, &self.progress_description(cfg));
+        // pkgDebianIndexTargetFile::GetIndexTarget → SelectFile's
+        // include/exclude option vectors.
         let target = self.target().cloned();
-        if !gen.select_file(
-            &name,
-            self.architecture(cfg).as_str(),
-            self.component(cfg).as_str(),
-            target.as_ref(),
-            self.index_flags(),
-            cfg,
-        ) {
-            return Err(format!("Problem with SelectFile {name}"));
+        let (inc, exc) = target
+            .as_ref()
+            .map(|t| {
+                (
+                    t.options
+                        .get("INCLUDE")
+                        .map(|v| crate::config::vectorize(v, ' '))
+                        .unwrap_or_default(),
+                    t.options
+                        .get("EXCLUDE")
+                        .map(|v| crate::config::vectorize(v, ' '))
+                        .unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default();
+        let inc_exc = target.as_ref().map(|_| (inc.as_slice(), exc.as_slice()));
+        if gen
+            .select_file(
+                &name,
+                self.label(),
+                self.architecture(cfg).as_str(),
+                self.component(cfg).as_str(),
+                self.index_flags(),
+                inc_exc,
+                opened.file_size,
+            )
+            .is_err()
+        {
+            crate::err::error(format!("Problem with SelectFile {name}"));
+            return Err(String::new());
         }
-        // Store IMS: File->Size = Pkg.FileSize(), File->mtime.
-        if let Some(o) = &opened {
-            gen.set_cur_file_ims(o.file_size, o.mtime);
-        }
-        if !gen.merge_list(&mut *parser, cfg) {
-            return Err(format!("Problem with MergeList {name}"));
+        // Store the IMS information
+        gen.set_cur_file_ims(opened.file_size, opened.mtime);
+        if gen.merge_list(&mut *parser).is_err() {
+            crate::err::error(format!("Problem with MergeList {name}"));
+            return Err(String::new());
         }
         Ok(())
     }
 
     /// `pkgDebianIndexFile::FindInCache` — filename match + stat IMS.
-    /// Returns the PkgFile element index or 0.
-    pub fn find_in_cache(&self, cache: &crate::cache::Cache, cfg: &Config) -> u32 {
+    /// `debDebPkgFileIndex` overrides to filename-match only ("file
+    /// size != content size"). Returns the PkgFile element index or 0.
+    pub fn find_in_cache(&self, cache: &dyn PkgFileCache, cfg: &Config) -> u32 {
         let name = self.index_file_name(cfg);
+        if self.kind() == IndexKind::DebPkgFile {
+            for f in cache.pkg_files() {
+                if cache.pf_file_name(f).as_deref() == Some(name.as_str()) {
+                    return f;
+                }
+            }
+            return 0;
+        }
         for f in cache.pkg_files() {
-            if cache.pf_file_name(f) != Some(name.as_str()) {
+            if cache.pf_file_name(f).as_deref() != Some(name.as_str()) {
                 continue;
             }
             let st = match std::fs::metadata(&name) {
@@ -741,7 +789,7 @@ impl IndexFile {
                     if cfg.find_b("Debug::pkgCacheGen", false) {
                         crate::err::debug(format!(
                             "DebianIndexFile::FindInCache - stat failed on {}",
-                            cache.pf_file_name(f).unwrap_or("")
+                            cache.pf_file_name(f).unwrap_or_default()
                         ));
                     }
                     return 0;
@@ -756,7 +804,7 @@ impl IndexFile {
                         cache.pf_size(f),
                         st.mtime(),
                         cache.pf_mtime(f),
-                        cache.pf_file_name(f).unwrap_or("")
+                        cache.pf_file_name(f).unwrap_or_default()
                     ));
                 }
                 return 0;
@@ -765,31 +813,70 @@ impl IndexFile {
         }
         0
     }
-
-    /// `debDebPkgFileIndex::FindInCache` — filename match only.
-    pub fn find_in_cache_deb(&self, cache: &crate::cache::Cache, cfg: &Config) -> u32 {
-        if self.kind() != IndexKind::DebPkgFile {
-            return self.find_in_cache(cache, cfg);
-        }
-        let name = self.index_file_name(cfg);
-        for f in cache.pkg_files() {
-            if cache.pf_file_name(f) == Some(name.as_str()) {
-                return f;
-            }
-        }
-        0
-    }
 }
 
 // pkgCache::Flag values used by GetIndexFlags (cache.rs re-exports).
 fn cache_flag_not_source() -> u8 {
-    crate::cache::flag::NOTSOURCE
+    crate::cache::flag::NOT_SOURCE
 }
 fn cache_flag_no_packages() -> u8 {
-    crate::cache::flag::NOPACKAGES
+    crate::cache::flag::NO_PACKAGES
 }
 fn cache_flag_local_source() -> u8 {
-    crate::cache::flag::LOCALSOURCE
+    crate::cache::flag::LOCAL_SOURCE
+}
+
+/// Read side of a package-file list — implemented by both the decoded
+/// `pkgcache.bin` view (`cache::Cache`, `CheckValidity`) and the
+/// in-progress generator map (`Gen`, `BuildCache` dedup).
+pub trait PkgFileCache {
+    /// `pkgCache::FileBegin`..`FileEnd` element indices.
+    fn pkg_files(&self) -> Vec<u32>;
+    fn pf_file_name(&self, f: u32) -> Option<String>;
+    fn pf_size(&self, f: u32) -> u64;
+    fn pf_mtime(&self, f: u32) -> i64;
+    fn pf_id(&self, f: u32) -> u32;
+}
+
+impl PkgFileCache for crate::cache::Cache {
+    fn pkg_files(&self) -> Vec<u32> {
+        crate::cache::Cache::pkg_files(self)
+    }
+    fn pf_file_name(&self, f: u32) -> Option<String> {
+        self.pf_file_name(f).map(str::to_string)
+    }
+    fn pf_size(&self, f: u32) -> u64 {
+        self.pf_size(f)
+    }
+    fn pf_mtime(&self, f: u32) -> i64 {
+        self.pf_mtime(f)
+    }
+    fn pf_id(&self, f: u32) -> u32 {
+        self.pf_id(f) as u32
+    }
+}
+
+impl PkgFileCache for crate::gen::Gen {
+    fn pkg_files(&self) -> Vec<u32> {
+        self.pkg_files()
+    }
+    fn pf_file_name(&self, f: u32) -> Option<String> {
+        let s = self.pf_file_name(f);
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+    fn pf_size(&self, f: u32) -> u64 {
+        self.pf_size(f)
+    }
+    fn pf_mtime(&self, f: u32) -> i64 {
+        self.pf_mtime(f)
+    }
+    fn pf_id(&self, f: u32) -> u32 {
+        self.pf_id(f)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -798,7 +885,7 @@ fn cache_flag_local_source() -> u8 {
 
 /// `OpenMaybeClearSignedFile` + tagfile — returns the first stanza's
 /// fields we need. Errors are queued upstream via ScopedErrors.
-pub fn read_release_stanza(path: &str, cfg: &Config) -> Option<TagSectionLite> {
+pub fn read_release_stanza(path: &str, _cfg: &Config) -> Option<TagSectionLite> {
     let data = match read_maybe_clearsigned(path) {
         Ok(d) => d,
         Err(_) => return None,
@@ -849,17 +936,21 @@ impl TagSectionLite {
             }
         }
         let mut flags = 0u8;
-        s.find_flag("NotAutomatic", &mut flags, crate::cache::flag::NOTAUTOMATIC);
+        s.find_flag(
+            "NotAutomatic",
+            &mut flags,
+            crate::cache::flag::NOT_AUTOMATIC,
+        );
         let mut flags2 = 0u8;
         s.find_flag(
             "ButAutomaticUpgrades",
             &mut flags2,
-            crate::cache::flag::BUTAUTOMATICUPGRADES,
+            crate::cache::flag::BUT_AUTOMATIC_UPGRADES,
         );
         TagSectionLite {
             fields,
-            notautomatic: (flags & crate::cache::flag::NOTAUTOMATIC) != 0,
-            butautomaticupgrades: (flags2 & crate::cache::flag::BUTAUTOMATICUPGRADES) != 0,
+            notautomatic: (flags & crate::cache::flag::NOT_AUTOMATIC) != 0,
+            butautomaticupgrades: (flags2 & crate::cache::flag::BUT_AUTOMATIC_UPGRADES) != 0,
         }
     }
 
@@ -876,21 +967,49 @@ impl TagSectionLite {
 /// `FileFd::None`? Check: `OpenMaybeClearSignedFile` → `make_unique_FILE`
 /// — plain fopen, NO decompression. InRelease/Release are never
 /// compressed in practice).
+/// `LineBuffer::readFrom` — strip trailing `\n`, `\r`, then ` ` and `\t`.
+fn clearsigned_line(raw: &str) -> &str {
+    raw.trim_end_matches(['\n', '\r'])
+        .trim_end_matches([' ', '\t'])
+}
+
 pub fn read_maybe_clearsigned(path: &str) -> Result<Vec<u8>, String> {
     let raw = std::fs::read(path).map_err(|e| e.to_string())?;
-    // Line-based scan matching SplitClearSignedFile.
     let text = String::from_utf8_lossy(&raw);
-    let mut lines = text.split_inclusive('\n').peekable();
-    let first = lines.next().unwrap_or("").trim_end_matches(['\n', '\r']);
+    // `str::lines` already splits on \n and strips a trailing \r;
+    // clearsigned_line applies the rfc4880 trailing-whitespace rule.
+    let mut lines = text.lines().map(clearsigned_line);
+    let mut next = move || lines.next();
+
+    let Some(first) = next() else {
+        // empty file: upstream readFrom fails → error
+        crate::err::error(format!(
+            "Splitting of clearsigned file {path} failed as it doesn't contain all expected parts"
+        ));
+        return Err(format!("clearsigned {path}"));
+    };
     if first != "-----BEGIN PGP SIGNED MESSAGE-----" {
-        // Not clearsigned — upstream scans the whole file for a BEGIN
-        // line and errors if found later; we replicate loosely: return
-        // raw content. (Error path only matters for malformed files.)
+        // Not clearsigned — scan the whole file for a BEGIN line;
+        // error only if one appears later, else use raw content.
+        while let Some(l) = next() {
+            if l == "-----BEGIN PGP SIGNED MESSAGE-----" {
+                crate::err::error(format!(
+                    "Clearsigned file '{path}' does not start with a signed message block."
+                ));
+                return Err(format!("clearsigned {path}"));
+            }
+        }
         return Ok(raw);
     }
-    // Armor headers until empty line.
-    for line in lines.by_ref() {
-        let l = line.trim_end_matches(['\n', '\r']);
+
+    // Armor headers until the empty line.
+    loop {
+        let Some(l) = next() else {
+            crate::err::error(format!(
+                "Splitting of clearsigned file {path} failed as it doesn't contain all expected parts"
+            ));
+            return Err(format!("clearsigned {path}"));
+        };
         if l.is_empty() {
             break;
         }
@@ -901,22 +1020,26 @@ pub fn read_maybe_clearsigned(path: &str) -> Result<Vec<u8>, String> {
             return Err(format!("clearsigned {path}"));
         }
     }
-    // Message body until signature.
-    let mut out = Vec::new();
+
+    // Message body: lines joined by '\n' separators, no trailing
+    // newline; "- " dash-escapes are stripped.
+    let mut out: Vec<u8> = Vec::new();
     let mut first_line = true;
-    let mut in_sig = false;
-    for line in lines.by_ref() {
-        let l = line.trim_end_matches(['\n', '\r']);
-        if !in_sig && l.starts_with('-') {
+    loop {
+        let Some(l) = next() else {
+            crate::err::error(format!(
+                "Splitting of clearsigned file {path} failed as it doesn't contain all expected parts"
+            ));
+            return Err(format!("clearsigned {path}"));
+        };
+        if l.starts_with('-') {
             if l == "-----BEGIN PGP SIGNATURE-----" {
-                in_sig = true;
                 break;
             } else if let Some(rest) = l.strip_prefix("- ") {
                 if !first_line {
                     out.push(b'\n');
                 }
                 out.extend_from_slice(rest.as_bytes());
-                out.push(b'\n');
                 first_line = false;
                 continue;
             } else {
@@ -930,8 +1053,39 @@ pub fn read_maybe_clearsigned(path: &str) -> Result<Vec<u8>, String> {
             out.push(b'\n');
         }
         out.extend_from_slice(l.as_bytes());
-        out.push(b'\n');
         first_line = false;
+    }
+
+    // Signature block validation (SignatureFile is NULL upstream —
+    // lines are only checked, not stored).
+    let mut open_signature = true;
+    loop {
+        match next() {
+            None => break, // acceptEoF
+            Some(l) => {
+                if open_signature {
+                    if l == "-----END PGP SIGNATURE-----" {
+                        open_signature = false;
+                    } else if l.starts_with('-') {
+                        crate::err::error(format!(
+                            "Clearsigned file '{path}' contains unexpected line starting with a dash (sig)"
+                        ));
+                        return Err(format!("clearsigned {path}"));
+                    }
+                } else if l == "-----BEGIN PGP SIGNATURE-----" {
+                    open_signature = true;
+                } else {
+                    crate::err::error(format!(
+                        "Clearsigned file '{path}' contains unsigned lines."
+                    ));
+                    return Err(format!("clearsigned {path}"));
+                }
+            }
+        }
+    }
+    if open_signature {
+        crate::err::error(format!("Signature in file {path} wasn't closed"));
+        return Err(format!("clearsigned {path}"));
     }
     Ok(out)
 }

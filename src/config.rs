@@ -342,9 +342,6 @@ impl Config {
                 continue;
             }
             if val.starts_with('/') {
-                if val.starts_with("/dev/null") {
-                    val.replace_range(0..9, "");
-                }
                 break;
             }
             if val.starts_with("~/") || val.starts_with("./") || val.starts_with("../") {
@@ -561,7 +558,8 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-fn fl_normalize(file: &str) -> String {
+/// `flNormalizePath` — collapse `//`, `/./` and `/../` components.
+pub fn fl_normalize(file: &str) -> String {
     let mut f = file.to_string();
     if f.is_empty() {
         return f;

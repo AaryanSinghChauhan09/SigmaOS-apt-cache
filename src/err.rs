@@ -119,6 +119,24 @@ pub fn merge_with_stack() {
     });
 }
 
+/// `GlobalError::PopMessage` — remove and return the front message's
+/// text; recomputes the pending flag (clears it when no ERROR/FATAL
+/// remains).
+pub fn pop_message() -> String {
+    with(|s| {
+        let Some(item) = s.messages.first() else {
+            return String::new();
+        };
+        let text = item.text.clone();
+        let was_error = item.ty >= MsgType::Error;
+        s.messages.remove(0);
+        if s.pending && was_error && !s.messages.iter().any(|m| m.ty >= MsgType::Error) {
+            s.pending = false;
+        }
+        text
+    })
+}
+
 /// `GlobalError::Discard`.
 pub fn discard() {
     with(|s| {

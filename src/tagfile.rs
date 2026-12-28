@@ -363,12 +363,13 @@ fn scan_stanza(data: &[u8], start: usize) -> Option<Scanned> {
             flush!();
             // find ':' — memchr over the rest of the buffer
             let colon = memchr(b':', &data[stop..n])? + stop;
-            // EndTag: walk back over whitespace before the colon
+            // EndTag: walk back over whitespace before the colon —
+            // lands just past the last name char (the colon itself
+            // when unspaced).
             let mut etag = colon;
             while etag > stop && is_space(data[etag - 1]) {
                 etag -= 1;
             }
-            etag += 1;
             // StartValue: colon+1, skip isspace; stop early on '\n'
             // not followed by ' '
             let mut vs = colon + 1;
@@ -396,10 +397,11 @@ fn scan_stanza(data: &[u8], start: usize) -> Option<Scanned> {
         // blank line → end of record
         if stop + 1 < n && data[stop + 1] == b'\n' {
             flush!();
-            // sentinel: record end marker for value trimming
+            // sentinel: record end marker for value trimming — empty
+            // name region so field lookups skip it.
             tags.push(TagData {
                 start_tag: stop - section,
-                end_tag: 0,
+                end_tag: stop - section,
                 start_value: usize::MAX,
             });
             // TrimRecord(false): advance past all '\n'/'\r'

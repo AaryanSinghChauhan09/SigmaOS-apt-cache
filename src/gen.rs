@@ -27,6 +27,8 @@ pub const VERFILE_SZ: usize = cache::VERFILE_SZ;
 pub const DESCFILE_SZ: usize = cache::DESCFILE_SZ;
 pub const EXTRA_SZ: usize = cache::EXTRA_SZ;
 pub const HEADER_SZ: usize = cache::HEADER_SZ;
+/// `Header.Pools` offset — `DynamicMmap::from_image` pool adoption.
+pub const HEADER_POOLS_OFF: usize = hdr::POOLS;
 
 // ---------------------------------------------------------------------------
 // Header field offsets (pkgCache::Header, 736 bytes)
@@ -448,7 +450,7 @@ impl Gen {
         self.ru64(rec(r, RLS_SZ) + off::RLS_SIZE)
     }
     #[inline]
-    fn rls_set_size(&mut self, r: u32, v: u64) {
+    pub fn rls_set_size(&mut self, r: u32, v: u64) {
         let o = rec(r, RLS_SZ) + off::RLS_SIZE;
         self.wu64(o, v);
     }
@@ -460,7 +462,7 @@ impl Gen {
             .unwrap_or(0)
     }
     #[inline]
-    fn rls_set_mtime(&mut self, r: u32, v: i64) {
+    pub fn rls_set_mtime(&mut self, r: u32, v: i64) {
         let o = rec(r, RLS_SZ) + off::RLS_MTIME;
         self.dm()[o..o + 8].copy_from_slice(&v.to_le_bytes());
     }
@@ -469,7 +471,7 @@ impl Gen {
         self.ru8(rec(r, RLS_SZ) + off::RLS_FLAGS)
     }
     #[inline]
-    fn rls_set_flags(&mut self, r: u32, v: u8) {
+    pub fn rls_set_flags(&mut self, r: u32, v: u8) {
         let o = rec(r, RLS_SZ) + off::RLS_FLAGS;
         self.wu8(o, v);
     }
@@ -883,15 +885,17 @@ impl Gen {
         }
     }
 
-    /// `pkgCache::GrpIterator::FindPreferredPkg(false)`.
+    /// `pkgCache::GrpIterator::FindPreferredPkg(false)` —
+    /// `PreferNonVirtual == false` drops the VersionList requirement.
     pub fn grp_find_preferred_pkg(&self, g: u32) -> u32 {
+        let ok = |p: u32| p != 0;
         let mut p = self.grp_find_pkg(g, "native");
-        if p != 0 && self.pkg_version_list(p) != 0 {
+        if ok(p) {
             return p;
         }
         for a in crate::util::get_architectures(&self.cfg) {
             p = self.grp_find_pkg(g, &a);
-            if p != 0 && self.pkg_version_list(p) != 0 {
+            if ok(p) {
                 return p;
             }
         }
@@ -900,22 +904,16 @@ impl Gen {
             .find_vector("APT::BarbarianArchitectures", "", true)
         {
             p = self.grp_find_pkg(g, &a);
-            if p != 0 && self.pkg_version_list(p) != 0 {
+            if ok(p) {
                 return p;
             }
         }
         p = self.grp_find_pkg(g, "none");
-        if p != 0 && self.pkg_version_list(p) != 0 {
+        if ok(p) {
             return p;
         }
-        let mut p = self.grp_package_list(g);
-        while p != 0 {
-            if self.pkg_version_list(p) != 0 {
-                return p;
-            }
-            p = self.grp_next_pkg(g, p);
-        }
-        0
+        // the "rest" — first package of the group
+        self.grp_package_list(g)
     }
 
     /// `pkgCacheGenerator::GetCurFile`.
@@ -927,6 +925,24 @@ impl Gen {
     #[inline]
     pub fn cur_rls_file_idx(&self) -> u32 {
         self.cur_rls_file
+    }
+    /// Store IMS (Size/mtime) on the current ReleaseFile —
+    /// `debReleaseIndex::Merge`'s `File->Size = st_size` step.
+    pub fn set_cur_rls_ims(&mut self, size: u64, mtime: i64) {
+        let r = self.cur_rls_file;
+        if r != 0 {
+            self.rls_set_size(r, size);
+            self.rls_set_mtime(r, mtime);
+        }
+    }
+    /// Store IMS (Size/mtime) on the current PackageFile —
+    /// `pkgDebianIndexFile::Merge`'s `File->Size = Pkg.FileSize()` step.
+    pub fn set_cur_file_ims(&mut self, size: u64, mtime: i64) {
+        let f = self.cur_file;
+        if f != 0 {
+            self.pf_set_size(f, size);
+            self.pf_set_mtime(f, mtime);
+        }
     }
     /// `pkgCacheGenerator::PkgFileName`.
     #[inline]
@@ -1002,6 +1018,99 @@ impl Gen {
     #[inline]
     pub fn rls_list_head(&self) -> u32 {
         self.rls_file_list()
+    }
+
+    /// `pkgCache::FileBegin`..`FileEnd` — all PackageFile element indices.
+    pub fn pkg_files(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut f = self.file_list();
+        while f != 0 {
+            out.push(f);
+            f = self.pf_next(f);
+        }
+        out
+    }
+
+    // -- pkgCacheGenerator driver surface ----------------------------------
+
+    /// `pkgCacheGenerator(pMap, Prog)` — wrap an existing map image
+    /// (the `loadBackMMapFromFile` path) or an empty one.
+    pub fn with_map(cfg: Config, map: DynamicMmap) -> Gen {
+        Gen {
+            map,
+            cfg,
+            cur_rls_file: 0,
+            cur_file: 0,
+            rls_name: String::new(),
+            pkg_name_str: String::new(),
+            include: HashSet::new(),
+            exclude: HashSet::new(),
+            str_mixed: HashMap::new(),
+            str_versions: HashMap::new(),
+            str_sections: HashMap::new(),
+            version_extra: Vec::new(),
+        }
+    }
+
+    /// `pkgCacheGenerator()` over a fresh anonymous map —
+    /// `MakeStatusCache`'s `CreateDynamicMMap(NULL, 0)`.
+    pub fn new(cfg: Config) -> Gen {
+        Self::with_map(cfg, DynamicMmap::new(0))
+    }
+
+    /// Consume the generator, returning the map image
+    /// (`*OutMap = Map.release()`).
+    pub fn into_map(self) -> DynamicMmap {
+        self.map
+    }
+
+    /// `Map->Data()`/`Map->Size()` for `writeBackMMapToFile`.
+    pub fn map_data(&self) -> &[u8] {
+        self.map.data()
+    }
+    pub fn map_size(&self) -> u64 {
+        self.map.size()
+    }
+
+    /// `Header.Pools` live inside the map image upstream
+    /// (`UsePools(Header.Pools, …)` aliases them); our allocator keeps a
+    /// side array, so the header copy must be refreshed before write-back.
+    pub fn sync_pools(&mut self) {
+        for i in 0..crate::mmap::POOL_COUNT {
+            let base = hdr::POOLS + i * 24;
+            let p = self.map.pools()[i];
+            self.wu64(base, p.item_size);
+            self.wu64(base + 8, p.start);
+            self.wu64(base + 16, p.count);
+        }
+    }
+
+    /// `HeaderP->Dirty = v`.
+    pub fn set_header_dirty(&mut self, v: bool) {
+        self.set_dirty(v);
+    }
+
+    /// `HeaderP->CacheFileSize = CacheHash()`.
+    pub fn set_header_cache_file_size(&mut self) {
+        let h = cache::cache_hash(self.map.data(), crate::PACKAGE_VERSION);
+        self.set_cache_file_size(h);
+    }
+
+    /// `Cache.CacheHash()` over the current image.
+    pub fn cache_hash(&self) -> u32 {
+        cache::cache_hash(self.map.data(), crate::PACKAGE_VERSION)
+    }
+
+    /// `pkgCache::ReMap(Errorchecks=true)` on the in-memory image —
+    /// queues the upstream error text on failure but never aborts
+    /// (upstream ignores ReMap's return value in `Start`).
+    fn remap_validate(&self) {
+        if let Err(e) = cache::decode_bytes(self.map.data(), &self.cfg) {
+            match e {
+                cache::CacheError::Invalid(msg) => crate::err::error(msg),
+                cache::CacheError::Io(msg) => crate::err::error(msg),
+            }
+        }
     }
 
     // -- allocation + strings ----------------------------------------------
@@ -1551,9 +1660,24 @@ impl Gen {
 #[allow(dead_code)]
 impl Gen {
     /// `pkgCacheGenerator::Start` — header + hash tables + version-system
-    /// strings. `arch`/`architectures`/`ver_sys_label` are the apt
-    /// configuration values.
+    /// strings on a fresh map, or `pkgCache::ReMap` + `UsePools` on a
+    /// map loaded back from an existing cache file.
+    /// `arch`/`ver_sys_label` are the apt configuration values.
     pub fn start(&mut self, arch: &str, ver_sys_label: &str) -> Result<(), String> {
+        if self.map.size() != 0 {
+            // "Map directly from the existing file": ReMap validates
+            // the image (errors are queued upstream; Start still
+            // returns true), UsePools adopts the header's pool table
+            // (done by DynamicMmap::from_image), and the versioning
+            // system must match.
+            self.remap_validate();
+            let vs = self.view_string(self.ver_sys_name());
+            if vs != ver_sys_label {
+                crate::err::error("Cache has an incompatible versioning system".into());
+            }
+            self.set_dirty(true);
+            return Ok(());
+        }
         // RawAllocate(sizeof(Header)) — header occupies [0,736)
         self.map.raw_allocate(HEADER_SZ as u64, 0);
         // UsePools(Header.Pools, 26)
@@ -1642,9 +1766,12 @@ impl Gen {
         }
         self.grp_set_name(group, idx_name);
         let hash = self.s_hash(name);
-        let mut insert_at = self.grp_hash(hash);
-        while insert_at != 0 {
-            let existing = self.view_string(self.grp_field(insert_at, off::GRP_NAME));
+        // `insertAt` upstream is a pointer to the link slot — either the
+        // bucket head or the predecessor's Next. `prev == 0` → bucket.
+        let mut prev = 0u32;
+        let mut cur = self.grp_hash(hash);
+        while cur != 0 {
+            let existing = self.view_string(self.grp_field(cur, off::GRP_NAME));
             // StringViewCompareFast(Name, existing) > 0 → advance
             match name
                 .len()
@@ -1652,13 +1779,18 @@ impl Gen {
                 .then_with(|| name.cmp(&existing))
             {
                 std::cmp::Ordering::Greater => {
-                    insert_at = self.grp_next(insert_at);
+                    prev = cur;
+                    cur = self.grp_next(cur);
                 }
                 _ => break,
             }
         }
-        self.grp_set_next(group, insert_at);
-        self.set_grp_hash(hash, group);
+        self.grp_set_next(group, cur);
+        if prev == 0 {
+            self.set_grp_hash(hash, group);
+        } else {
+            self.grp_set_next(prev, group);
+        }
         let id = self.group_count();
         self.set_group_count(id + 1);
         self.grp_set_id(group, id);
@@ -1692,19 +1824,28 @@ impl Gen {
         if self.grp_first_pkg(grp) == 0 {
             self.grp_set_first_pkg(grp, package);
             let hash = self.s_hash(name);
-            let mut insert_at = self.pkg_hash(hash);
-            while insert_at != 0 {
-                let g = self.pkg_group(insert_at);
+            // Same slot-pointer semantics as NewGroup: `prev == 0`
+            // writes the bucket head, else the predecessor's
+            // NextPackage.
+            let mut prev = 0u32;
+            let mut cur = self.pkg_hash(hash);
+            while cur != 0 {
+                let g = self.pkg_group(cur);
                 let gname = self.grp_name(g);
                 match name.len().cmp(&gname.len()).then_with(|| name.cmp(&gname)) {
                     std::cmp::Ordering::Greater => {
-                        insert_at = self.pkg_next_package(insert_at);
+                        prev = cur;
+                        cur = self.pkg_next_package(cur);
                     }
                     _ => break,
                 }
             }
-            self.pkg_set_next(package, insert_at);
-            self.set_pkg_hash(hash, package);
+            self.pkg_set_next(package, cur);
+            if prev == 0 {
+                self.set_pkg_hash(hash, package);
+            } else {
+                self.pkg_set_next(prev, package);
+            }
         } else {
             // sibling implicit provides (non-archspecific provides of
             // foreign versions on the preferred package)
@@ -1776,10 +1917,22 @@ impl Gen {
 
         // lazy-create foo (of amd64) provides foo:amd64
         if arch == "any" {
-            if let Some(found) = name.rfind(':') {
-                let arch_a = &name[found + 1..];
-                if arch_a != "any" {
-                    let name_a = &name[..found];
+            // upstream: `found = Name.rfind(':')`; `substr(found + 1)`
+            // wraps npos+1 → 0, so a name without ':' yields
+            // ArchA == NameA == the whole name (e.g. "$kernel").
+            let found = name.rfind(':').unwrap_or(usize::MAX);
+            let arch_a = if found == usize::MAX {
+                name
+            } else {
+                &name[found + 1..]
+            };
+            if arch_a != "any" {
+                {
+                    let name_a = if found == usize::MAX {
+                        name
+                    } else {
+                        &name[..found]
+                    };
                     let mut pkg_a = self.find_pkg_arch(name_a, arch_a);
                     if pkg_a == 0 {
                         pkg_a = self.new_package(name_a, arch_a)?;
@@ -2095,7 +2248,10 @@ impl Gen {
         let head = self.ver_desc_list(ver);
         let mut desc = self.find_description(head, cur_md5, cur_lang);
         if desc == 0 {
-            let di = self.new_description(cur_lang, cur_md5, *md5idx)?;
+            let pname = self.pkg_name(self.ver_parent_pkg(ver));
+            let di = self
+                .new_description(cur_lang, cur_md5, *md5idx)
+                .map_err(|_| Self::processing_err(&pname, "NewDescription1"))?;
             *md5idx = self.desc_field(di, off::DESC_MD5);
             let parent = self.ver_parent_pkg(ver);
             self.desc_set_parent_pkg(di, parent);
@@ -2110,7 +2266,9 @@ impl Gen {
             }
             desc = di;
         }
+        let pname = self.pkg_name(self.ver_parent_pkg(ver));
         self.new_file_desc(desc, offset, size)
+            .map_err(|_| Self::processing_err(&pname, "NewFileDesc1"))
     }
 
     /// `pkgCacheGenerator::NewDepends` — gen-level dependency create.
@@ -2271,6 +2429,7 @@ impl Gen {
         component: &str,
         flags: u8,
         include_exclude: Option<(&[String], &[String])>,
+        index_size: u64,
     ) -> Result<u32, String> {
         self.cur_file = 0;
         let f = self.alloc(PKGFILE_SZ);
@@ -2317,17 +2476,28 @@ impl Gen {
             self.include.extend(inc.iter().cloned());
             self.exclude.extend(exc.iter().cloned());
         }
+        crate::progress::sub_progress(index_size, "");
         Ok(f)
     }
 
     // -- MergeList family ---------------------------------------------------
 
+    /// `_error->Error("Error occurred while processing %s (%s%d)")` —
+    /// queues the wrapper message; the inner failure's own queued
+    /// diagnostics (if any) were already emitted deeper in the stack.
+    /// Returns the empty sentinel propagated as `Err`.
+    fn processing_err(pkg: &str, stage: &str) -> String {
+        crate::err::error(format!("Error occurred while processing {pkg} ({stage})"));
+        String::new()
+    }
+
     /// `pkgCacheGenerator::MergeList`.
-    pub fn merge_list<L: ListParser>(&mut self, list: &mut L) -> Result<(), String> {
+    pub fn merge_list<L: ListParser + ?Sized>(&mut self, list: &mut L) -> Result<(), String> {
+        let mut counter = 0u32;
         while list.step() {
             let package_name = list.package();
             if package_name.is_empty() {
-                return Err("empty package name".into());
+                return Err(String::new());
             }
             if self.exclude.contains(&package_name) {
                 continue;
@@ -2335,37 +2505,30 @@ impl Gen {
             if !self.include.is_empty() && !self.include.contains(&package_name) {
                 continue;
             }
+            counter += 1;
+            if counter % 100 == 0 {
+                crate::progress::progress(list.offset());
+            }
             let arch = list.architecture();
             let version = list.version();
             if version.is_empty() && arch.is_empty() {
                 self.merge_list_group(list, &package_name)?;
                 continue;
             }
-            let pkg = self.new_package(&package_name, &arch).map_err(|e| {
-                format!(
-                    "Error occurred while processing {} (NewPackage1): {e}",
-                    package_name
-                )
-            })?;
+            let pkg = self
+                .new_package(&package_name, &arch)
+                .map_err(|_| Self::processing_err(&package_name, "NewPackage1"))?;
             if version.is_empty() {
-                self.merge_list_package(list, pkg).map_err(|e| {
-                    format!(
-                        "Error occurred while processing {} (UsePackage1): {e}",
-                        package_name
-                    )
-                })?;
+                self.merge_list_package(list, pkg)?;
             } else {
-                self.merge_list_version(list, pkg, &version, None)
-                    .map_err(|e| {
-                        format!("Error occurred while processing {}: {e}", package_name)
-                    })?;
+                self.merge_list_version(list, pkg, &version, None)?;
             }
         }
         Ok(())
     }
 
     /// `pkgCacheGenerator::MergeListGroup`.
-    fn merge_list_group<L: ListParser>(
+    fn merge_list_group<L: ListParser + ?Sized>(
         &mut self,
         list: &mut L,
         grp_name: &str,
@@ -2383,14 +2546,15 @@ impl Gen {
     }
 
     /// `pkgCacheGenerator::MergeListPackage`.
-    fn merge_list_package<L: ListParser>(&mut self, list: &mut L, pkg: u32) -> Result<(), String> {
+    fn merge_list_package<L: ListParser + ?Sized>(
+        &mut self,
+        list: &mut L,
+        pkg: u32,
+    ) -> Result<(), String> {
         // Ver is the "end" iterator (element 0) for description stanzas
-        list.use_package(self, pkg, 0).map_err(|e| {
-            format!(
-                "Error occurred while processing {} (UsePackage1): {e}",
-                self.pkg_name(pkg)
-            )
-        })?;
+        let pname = self.pkg_name(pkg);
+        list.use_package(self, pkg, 0)
+            .map_err(|_| Self::processing_err(&pname, "UsePackage1"))?;
         let cur_md5 = list.description_md5();
         let avail = list.available_description_languages(&self.cfg);
         let mut ver = self.pkg_version_list(pkg);
@@ -2417,7 +2581,7 @@ impl Gen {
     }
 
     /// `pkgCacheGenerator::MergeListVersion`.
-    fn merge_list_version<L: ListParser>(
+    fn merge_list_version<L: ListParser + ?Sized>(
         &mut self,
         list: &mut L,
         pkg: u32,
@@ -2502,12 +2666,13 @@ impl Gen {
             }
         }
 
+        let pname = self.pkg_name(pkg);
         // dedup hit?
         if res == 0 && ver != 0 && self.ver_hash(ver) == hash {
             list.use_package(self, pkg, ver)
-                .map_err(|e| format!("Error occurred while processing (UsePackage2): {e}"))?;
+                .map_err(|_| Self::processing_err(&pname, "UsePackage2"))?;
             self.new_file_ver(ver, list.offset(), list.size())
-                .map_err(|e| format!("Error occurred while processing (NewFileVer1): {e}"))?;
+                .map_err(|_| Self::processing_err(&pname, "NewFileVer1"))?;
             if let Some(out) = out_ver {
                 *out = ver;
             }
@@ -2518,7 +2683,9 @@ impl Gen {
             Some(lv) => self.ver_next(lv),
             None => self.pkg_version_list(pkg),
         };
-        let verindex = self.new_version(version, pkg, hash, next)?;
+        let verindex = self
+            .new_version(version, pkg, hash, next)
+            .map_err(|_| Self::processing_err(&pname, "NewVersion1"))?;
         match last_ver {
             Some(lv) => self.ver_set_next(lv, verindex),
             None => self.pkg_set_ver_list(pkg, verindex),
@@ -2531,11 +2698,11 @@ impl Gen {
             self.version_extra[id][..64].copy_from_slice(&list_sha256.as_bytes()[..64]);
         }
         list.new_version(self, verindex)
-            .map_err(|e| format!("Error occurred while processing (NewVersion2): {e}"))?;
+            .map_err(|_| Self::processing_err(&pname, "NewVersion2"))?;
         list.use_package(self, pkg, verindex)
-            .map_err(|e| format!("Error occurred while processing (UsePackage3): {e}"))?;
+            .map_err(|_| Self::processing_err(&pname, "UsePackage3"))?;
         self.new_file_ver(verindex, list.offset(), list.size())
-            .map_err(|e| format!("Error occurred while processing (NewFileVer2): {e}"))?;
+            .map_err(|_| Self::processing_err(&pname, "NewFileVer2"))?;
 
         let grp = self.pkg_group(pkg);
         // first version of this package → implicit deps on all other
@@ -2549,14 +2716,16 @@ impl Gen {
                 if self.pkg_id(p) != self.pkg_id(pkg) {
                     let mut vv = self.pkg_version_list(p);
                     while vv != 0 {
-                        self.add_implicit_depends_ver(vv, pkg)?;
+                        self.add_implicit_depends_ver(vv, pkg)
+                            .map_err(|_| Self::processing_err(&pname, "AddImplicitDepends1"))?;
                         vv = self.ver_next(vv);
                     }
                 }
                 p = self.grp_next_pkg(grp, p);
             }
         }
-        self.add_implicit_depends_grp(grp, pkg, verindex)?;
+        self.add_implicit_depends_grp(grp, pkg, verindex)
+            .map_err(|_| Self::processing_err(&pname, "AddImplicitDepends2"))?;
 
         if let Some(out) = out_ver {
             *out = verindex;

@@ -111,34 +111,92 @@ fn match_class(p: &[char], c: char) -> Option<(bool, usize)> {
 // APT::Configuration::getArchitectures / getLanguages / variants
 // ---------------------------------------------------------------------------
 
+/// `debSystem::StripDpkgChrootDirectory`.
+fn strip_dpkg_chroot_directory(file: &str, cfg: &Config) -> String {
+    // If the filename string begins with DPkg::Chroot-Directory, return
+    // the substr that is within the chroot so dpkg can access it.
+    let chrootdir = cfg.find_dir("DPkg::Chroot-Directory", "/");
+    let len = chrootdir.len();
+    if chrootdir == "/" || !file.starts_with(&chrootdir) {
+        return file.to_string();
+    }
+    let mut len = len;
+    if chrootdir.ends_with('/') {
+        len -= 1;
+    }
+    file[len..].to_string()
+}
+
+/// `debSystem::GetDpkgExecutable`.
+fn get_dpkg_executable(cfg: &Config) -> String {
+    let mut dpkg_executable = cfg.find("Dir::Bin::dpkg", "dpkg");
+    if dpkg_executable.starts_with('/') && std::fs::metadata(&dpkg_executable).is_err() {
+        // _error->Warning — queue, don't print.
+        crate::err::warning(
+            "The dpkg executable set in Dir::Bin::dpkg is missing, falling back to using default dpkg."
+                .into(),
+        );
+        dpkg_executable = "dpkg".to_string();
+    }
+    strip_dpkg_chroot_directory(&dpkg_executable, cfg)
+}
+
+/// `debSystem::GetDpkgBaseCommand`.
+fn get_dpkg_base_command(cfg: &Config) -> Vec<String> {
+    let mut args = vec![get_dpkg_executable(cfg)];
+    // Stick in any custom dpkg options (DPkg::Options children values).
+    for opt in cfg.find_vector("DPkg::Options", "", false) {
+        if !opt.is_empty() {
+            args.push(opt);
+        }
+    }
+    let status = cfg.find_file("Dir::State::status", "");
+    let admindir = strip_dpkg_chroot_directory(&crate::genutil::fl_not_file(&status), cfg);
+    if admindir != "/var/lib/dpkg/" {
+        args.push("--admindir".to_string());
+        args.push(admindir);
+    }
+    args
+}
+
+/// `debSystem::ArchitecturesSupported` — APT::Architecture plus the
+/// output of `dpkg --print-foreign-architectures` via ExecDpkg.
+fn architectures_supported(cfg: &Config) -> Vec<String> {
+    let mut archs: Vec<String> = Vec::new();
+    let arch = cfg.find("APT::Architecture", "");
+    if !arch.is_empty() {
+        archs.push(arch);
+    }
+    let mut args = get_dpkg_base_command(cfg);
+    args.push("--print-foreign-architectures".to_string());
+    // ExecDpkg — DiscardOutput (stderr→null); stdout parsed either way.
+    let Ok(out) = std::process::Command::new(&args[0])
+        .args(&args[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return archs;
+    };
+    // strtok_r(buf, " ") per line — whitespace tokens.
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        for a in line.split_whitespace() {
+            let a = a.trim();
+            if !a.is_empty() && !archs.iter().any(|x| x == a) {
+                archs.push(a.to_string());
+            }
+        }
+    }
+    archs
+}
+
 /// debSystem::ArchitecturesSupported + getArchitectures merge rules.
 pub fn get_architectures(cfg: &Config) -> Vec<String> {
     let arch = cfg.find("APT::Architecture", "");
-    let mut archs: Vec<String> = cfg
-        .find_vector("APT::Architectures", "", false)
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect();
+    let mut archs: Vec<String> = cfg.find_vector("APT::Architectures", "", false);
     if archs.is_empty() {
-        // _system->ArchitecturesSupported(): APT::Architecture plus the
-        // output of `dpkg --print-foreign-architectures`.
-        if !arch.is_empty() {
-            archs.push(arch.clone());
-        }
-        if let Ok(out) = std::process::Command::new(cfg.find("Dir::Bin::dpkg", "/usr/bin/dpkg"))
-            .args(["--print-foreign-architectures"])
-            .output()
-        {
-            if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    for a in line.split_whitespace() {
-                        if !archs.contains(&a.to_string()) {
-                            archs.push(a.to_string());
-                        }
-                    }
-                }
-            }
-        }
+        archs = architectures_supported(cfg);
     }
     if archs.is_empty() || !archs.contains(&arch) {
         archs.insert(0, arch);
@@ -147,12 +205,8 @@ pub fn get_architectures(cfg: &Config) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     archs.retain(|a| !a.is_empty() && seen.insert(a.clone()));
     // remove barbarian architectures
-    let barbarian: Vec<String> = cfg
-        .find_vector("APT::BarbarianArchitectures", "", false)
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect();
-    archs.retain(|a| !barbarian.contains(a));
+    let barbarian: Vec<String> = cfg.find_vector("APT::BarbarianArchitectures", "", false);
+    archs.retain(|a| !barbarian.iter().any(|b| b == a));
     archs
 }
 

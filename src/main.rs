@@ -36,7 +36,8 @@ const USAGE: &str = "usage: apt-cache [--lists DIR] <command>\n\
          \x20                   showpkg <pkg> [<pkg>...], unmet [pkg...], pkgnames [prefix],\n\
          \x20                   showauto, dump, dotty [pkg...], xvcg [pkg...], dumpavail\n\
          \x20                   policy options: --preferences FILE (repeatable),\n\
-         \x20                   --no-preferences (ignore /etc/apt/preferences*)";
+         \x20                   --no-preferences (ignore /etc/apt/preferences*)\n\
+         \x20 gencaches          build the pkgcache.bin/srcpkgcache.bin caches";
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -186,6 +187,37 @@ fn cmd_pkgcache(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `apt-cache gencaches` — `pkgCacheFile::BuildCaches(&Progress, true)`.
+fn cmd_gencaches() -> ExitCode {
+    let mut cfg = config::system_config();
+    // apt-cache.cc main: APT::Cache::Generate → pkgCacheFile::Generate.
+    if cfg.exists("APT::Cache::Generate") {
+        let v = cfg.find_b("APT::Cache::Generate", true);
+        cfg.set("pkgCacheFile::Generate", if v { "1" } else { "0" });
+    }
+    // InitOutput: stdout not a tty → quiet=1 (unless explicitly set).
+    if !std::io::stdout().is_terminal() && !cfg.exists("quiet") {
+        cfg.set("quiet", "1");
+    }
+    sigmaos_apt_cache::progress::install(&cfg);
+    let returned = sigmaos_apt_cache::gencache::build_caches(&mut cfg);
+    sigmaos_apt_cache::progress::clear();
+    // DispatchCommandLine — dump queued messages, then derive exit code.
+    let errors = sigmaos_apt_cache::err::pending_error();
+    if cfg.find_b("APT::Audit", false) {
+        sigmaos_apt_cache::err::dump_errors(sigmaos_apt_cache::err::MsgType::Audit);
+    } else if cfg.find_i("quiet", 0) > 0 {
+        sigmaos_apt_cache::err::dump_errors(sigmaos_apt_cache::err::MsgType::Warning);
+    } else {
+        sigmaos_apt_cache::err::dump_errors(sigmaos_apt_cache::err::MsgType::Notice);
+    }
+    if !returned || errors {
+        ExitCode::from(100)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn usage_code() -> ExitCode {
     eprintln!("{USAGE}");
     ExitCode::from(2)
@@ -282,6 +314,12 @@ fn decode_pkgcache(
     arch: Option<String>,
 ) -> Result<sigmaos_apt_cache::cache::Cache, ExitCode> {
     let mut cfg = config::system_config();
+    // debSystem::Initialize — Dir::State::status default (needed by
+    // getArchitectures → ExecDpkg's --admindir resolution).
+    if !cfg.exists("Dir::State::status") {
+        let loc = sigmaos_apt_cache::gencache::dpkg_status_location(&cfg);
+        cfg.set("Dir::State::status", &loc);
+    }
     if let Some(a) = arch {
         cfg.set("APT::Architecture", &a);
     }
@@ -4866,6 +4904,7 @@ fn main() -> ExitCode {
                 | "xvcg"
                 | "dumpavail"
                 | "show"
+                | "gencaches"
         )
     }) {
         let cmd = args[cpos].clone();
@@ -4889,6 +4928,7 @@ fn main() -> ExitCode {
                 "xvcg" => cmd_xvcg(&rest),
                 "dumpavail" => cmd_dumpavail(&rest),
                 "show" => cmd_show(&rest),
+                "gencaches" => cmd_gencaches(),
                 _ => cmd_dep_query(&rest, false),
             };
         }

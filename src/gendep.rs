@@ -207,7 +207,9 @@ impl DebListParser {
                     i += 1;
                     continue;
                 }
-                result = 33 * result + c.to_ascii_lowercase() as u64;
+                result = result
+                    .wrapping_mul(33)
+                    .wrapping_add(c.to_ascii_lowercase() as u64);
                 i += 1;
             }
         }

@@ -260,7 +260,7 @@ pub const PRIO_EXTRA: u8 = 5;
 #[derive(Debug)]
 pub enum CacheError {
     Io(String),
-    Invalid(&'static str),
+    Invalid(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -1272,6 +1272,12 @@ impl Cache {
     pub fn rls_id(&self, idx: u32) -> u16 {
         self.rls_u16(idx, off::RLS_ID)
     }
+    pub fn rls_size(&self, idx: u32) -> u64 {
+        self.rls_u64(idx, off::RLS_SIZE)
+    }
+    pub fn rls_mtime(&self, idx: u32) -> i64 {
+        self.rls_i64(idx, off::RLS_MTIME)
+    }
 
     // VerFile / DescFile.
     pub fn vf_file(&self, idx: u32) -> u32 {
@@ -1333,25 +1339,31 @@ fn rd_i64(d: &[u8], o: usize) -> i64 {
 /// `pkgCache::ReMap(Errorchecks=true)` — signature/version/sizes/arch/hash.
 pub fn decode(path: &str, cfg: &Config) -> Result<Cache, CacheError> {
     let data = std::fs::read(path).map_err(|e| CacheError::Io(e.to_string()))?;
+    decode_bytes(&data, cfg)
+}
+
+/// `pkgCache::ReMap(Errorchecks=true)` over an in-memory image —
+/// `MakeStatusCache`/`loadBackMMapFromFile` validate the generated map
+/// without a file. Error strings match upstream `_error->Error` texts.
+pub fn decode_bytes(data: &[u8], cfg: &Config) -> Result<Cache, CacheError> {
+    let data = data.to_vec();
     if data.len() < HEADER_SZ {
-        return Err(CacheError::Invalid("Empty package cache"));
+        return Err(CacheError::Invalid("Empty package cache".into()));
     }
     let signature = rd_u32(&data, 0);
-    if signature != 0x98FE_76DC {
-        return Err(CacheError::Invalid("The package cache file is corrupted"));
+    let dirty = data[6] != 0;
+    // Upstream: Signature mismatch OR Dirty → "corrupted".
+    if signature != 0x98FE_76DC || dirty {
+        return Err(CacheError::Invalid(
+            "The package cache file is corrupted".into(),
+        ));
     }
     let major = data[4];
     let minor = data[5];
-    let dirty = data[6] != 0;
-    if major != 16 || minor != 0 || dirty {
-        return Err(CacheError::Invalid(
-            "The package cache file is an incompatible version",
-        ));
-    }
     let header_sz = rd_u16(&data, 8) as usize;
-    if header_sz != HEADER_SZ {
+    if major != 16 || minor != 0 || header_sz != HEADER_SZ {
         return Err(CacheError::Invalid(
-            "The package cache file is an incompatible version",
+            "The package cache file is an incompatible version".into(),
         ));
     }
     // sizeof checks (3.2.2 expected values)
@@ -1371,7 +1383,7 @@ pub fn decode(path: &str, cfg: &Config) -> Result<Cache, CacheError> {
     ];
     if data[10..22] != expected_sz {
         return Err(CacheError::Invalid(
-            "The package cache file is an incompatible version",
+            "The package cache file is an incompatible version".into(),
         ));
     }
 
@@ -1388,9 +1400,9 @@ pub fn decode(path: &str, cfg: &Config) -> Result<Cache, CacheError> {
     let description_count = rd_count(&data, &mut o);
     let depends_count = rd_count(&data, &mut o);
     let depends_data_count = rd_count(&data, &mut o);
-    let release_file_count = rd_u16(&data, o) as u16;
+    let release_file_count = rd_u16(&data, o);
     o += 2;
-    let package_file_count = rd_u16(&data, o) as u16;
+    let package_file_count = rd_u16(&data, o);
     o += 2;
     let ver_file_count = rd_count(&data, &mut o);
     let desc_file_count = rd_count(&data, &mut o);
@@ -1424,46 +1436,50 @@ pub fn decode(path: &str, cfg: &Config) -> Result<Cache, CacheError> {
     let _expected_hash = rd_u32(&data, o);
 
     if ver_sys_name == 0 || architecture == 0 || architectures == 0 {
-        return Err(CacheError::Invalid("The package cache file is corrupted"));
+        return Err(CacheError::Invalid(
+            "The package cache file is corrupted".into(),
+        ));
     }
 
     // VerSys must be the deb versioning system — its pkgVersioningSystem
-    // label is "Standard .deb" (apt-pkg/deb/debversion.cc).
+    // label is "Standard .deb" (apt-pkg/deb/debversion.cc). Upstream
+    // reports the stored label in the error text.
     let vs_label = read_string(&data, ver_sys_name).unwrap_or_default();
     if vs_label != "Standard .deb" {
-        return Err(CacheError::Invalid(
-            "This APT does not support the versioning system",
-        ));
+        return Err(CacheError::Invalid(format!(
+            "This APT does not support the versioning system '{vs_label}'"
+        )));
     }
 
     // Architecture check: cache Architecture + architectures list must match
-    // APT::Architecture + getArchitectures().
+    // APT::Architecture + getArchitectures() (incl. ";variants").
     let arch_string = read_string(&data, architecture).unwrap_or_default();
     let archs_string = read_string(&data, architectures).unwrap_or_default();
     let cfg_arch = cfg.find("APT::Architecture", "");
-    if cfg_arch != arch_string {
-        return Err(CacheError::Invalid(
-            "The package cache was built for different architectures",
-        ));
-    }
-    // The architectures list may carry ";variant" suffixes; compare the
-    // comma-joined arch names portion.
     let cfg_archs = crate::util::get_architectures(cfg);
-    let cache_archs: Vec<&str> = archs_string
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .split(',')
-        .collect();
-    let want: Vec<&str> = cfg_archs.iter().map(|s| s.as_str()).collect();
-    if cache_archs != want {
-        return Err(CacheError::Invalid(
-            "The package cache was built for different architectures",
-        ));
+    let mut list = cfg_archs.join(",");
+    let variants = crate::util::get_architecture_variants(cfg, &cfg_archs);
+    if !variants.is_empty() {
+        list.push(';');
+        for (i, v) in variants.iter().enumerate() {
+            if i > 0 {
+                list.push(',');
+            }
+            list.push_str(&v.name);
+        }
+    }
+    if cfg_arch != arch_string || list != archs_string {
+        return Err(CacheError::Invalid(format!(
+            "The package cache was built for different architectures: {archs_string} vs {list}"
+        )));
     }
 
-    // XXH3 integrity hash (checked by caller via verify_hash with the
-    // apt PACKAGE_VERSION string, e.g. "3.2.2").
+    // XXH3 integrity hash — `pkgCache::ReMap` always verifies it.
+    if cache_hash(&data, crate::PACKAGE_VERSION) != rd_u32(&data, 732) {
+        return Err(CacheError::Invalid(
+            "The package cache file is corrupted, it has the wrong hash".into(),
+        ));
+    }
 
     Ok(Cache {
         data,
@@ -1778,11 +1794,11 @@ mod tests {
         // Act + Assert: both fail fast as "Empty package cache".
         assert!(matches!(
             decode(&empty.to_string_lossy(), &test_cfg()),
-            Err(CacheError::Invalid("Empty package cache"))
+            Err(CacheError::Invalid(s)) if s == "Empty package cache"
         ));
         assert!(matches!(
             decode(&short.to_string_lossy(), &test_cfg()),
-            Err(CacheError::Invalid("Empty package cache"))
+            Err(CacheError::Invalid(s)) if s == "Empty package cache"
         ));
         let _ = std::fs::remove_file(&empty);
         let _ = std::fs::remove_file(&short);
@@ -1797,7 +1813,7 @@ mod tests {
         // Act + Assert
         assert!(matches!(
             decode(&f.to_string_lossy(), &test_cfg()),
-            Err(CacheError::Invalid("The package cache file is corrupted"))
+            Err(CacheError::Invalid(s)) if s == "The package cache file is corrupted"
         ));
         let _ = std::fs::remove_file(&f);
     }
@@ -1812,9 +1828,7 @@ mod tests {
         // Act + Assert
         assert!(matches!(
             decode(&f.to_string_lossy(), &test_cfg()),
-            Err(CacheError::Invalid(
-                "The package cache file is an incompatible version"
-            ))
+            Err(CacheError::Invalid(s)) if s == "The package cache file is an incompatible version"
         ));
         let _ = std::fs::remove_file(&f);
     }
