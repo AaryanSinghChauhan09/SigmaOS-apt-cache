@@ -2430,63 +2430,73 @@ fn fixup_uri(cfg: &Config, uri: &mut String) -> bool {
     true
 }
 
-/// `NormalizeSignedBy` — fingerprint normalization (the PGP-key-block
-/// introducer path only matters for signature verification, which the
-/// generator does not perform).
-fn normalize_signed_by(signed_by: &str, introducer: bool) -> String {
-    let mut sb = signed_by.to_string();
-    if introducer && sb.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
-        let mut out = String::new();
-        let mut in_block = false;
-        for line in sb.lines() {
-            if line.starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
-                in_block = true;
-                out.push_str(line);
-                out.push('\n');
-                continue;
-            }
-            if in_block {
-                out.push_str(line);
-                out.push('\n');
-                if line.starts_with("-----END PGP PUBLIC KEY BLOCK-----") {
-                    break;
-                }
-            }
-        }
-        sb = out;
+/// `transformFingergrpints` — 40 hex chars, or 41 with `!` at
+/// position 40 (after uppercasing); anything else is invalid.
+fn transform_fingerprint(finger: &str) -> String {
+    let f = finger.to_ascii_uppercase();
+    let b = f.as_bytes();
+    if b.len() == 40 && b.iter().all(|c| c.is_ascii_hexdigit()) {
+        return f;
     }
-    // upstream uppercases the whole string, then validates hex runs.
-    sb = sb.chars().map(|c| c.to_ascii_uppercase()).collect();
-    let fingers: Vec<String> = sb
-        .split([' ', '\t', '\n', '\r', ','])
-        .filter(|s| !s.is_empty())
-        .map(|s| transform_fingerprint(s.to_string()))
-        .collect();
-    let fingers: Vec<String> = fingers
-        .into_iter()
-        .filter(|f| {
-            // 40 hex chars, or 41 with '!' at position 40
-            let bytes = f.as_bytes();
-            if bytes.len() == 40 {
-                bytes.iter().all(|b| b.is_ascii_hexdigit())
-            } else if bytes.len() == 41 && bytes[40] == b'!' {
-                bytes[..40].iter().all(|b| b.is_ascii_hexdigit())
+    if b.len() == 41 && b[40] == b'!' && b[..40].iter().all(|c| c.is_ascii_hexdigit()) {
+        return f;
+    }
+    String::new()
+}
+
+/// `transformFingergrpintsWithFilenames` — absolute paths pass
+/// through untouched (no case folding, no hex check).
+fn transform_fingerprint_with_filename(finger: &str) -> String {
+    if !finger.is_empty() && finger.starts_with('/') {
+        return finger.to_string();
+    }
+    transform_fingerprint(finger)
+}
+
+/// `NormalizeSignedBy` (debmetaindex.cc).
+fn normalize_signed_by(signed_by: &str, introducer: bool) -> String {
+    // Embedded public PGP key: strip each line, "." decodes to an
+    // empty line, and every line keeps its newline.
+    if introducer && signed_by.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
+        let mut out = String::new();
+        for line in signed_by.lines() {
+            let l = line.trim();
+            out.push_str(if l == "." { "" } else { l });
+            out.push('\n');
+        }
+        return out;
+    }
+    // Whitespace becomes ',' then the string vectorizes on ','.
+    let mapped: String = signed_by
+        .chars()
+        .map(|c| {
+            if matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c') {
+                ','
             } else {
-                false
+                c
             }
         })
+        .collect();
+    let mut fingers: Vec<String> = mapped
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
         .collect();
     if fingers.is_empty() {
         return String::new();
     }
-    fingers.join(",")
-}
-
-fn transform_fingerprint(finger: String) -> String {
-    if finger.contains('/') {
-        return finger;
+    for f in fingers.iter_mut() {
+        *f = if introducer {
+            transform_fingerprint_with_filename(f)
+        } else {
+            transform_fingerprint(f)
+        };
     }
-    finger.chars().map(|c| c.to_ascii_uppercase()).collect()
+    // Any failed transform invalidates the whole value.
+    if fingers.iter().any(|f| f.is_empty()) {
+        return String::new();
+    }
+    fingers.join(",")
 }
 
 /// `SnapshotServer` (debmetaindex.cc).

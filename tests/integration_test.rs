@@ -118,15 +118,22 @@ fn empty_lists_dir_fails() {
 fn help_exits_zero_on_stdout() {
     let o = run(&["--help"]);
     assert_eq!(o.status.code(), Some(0));
-    assert!(stdout(&o).contains("usage: apt-cache"));
+    assert!(stdout(&o).contains("Usage: apt-cache"));
     assert!(o.stderr.is_empty());
 }
 
 #[test]
 fn usage_errors_exit_nonzero() {
+    // Upstream ParseCommandLine semantics: no command prints the help
+    // text and exits 1; an unknown operation exits 100; `search`
+    // without a pattern exits 100.
     let dir = lists_dir("usage");
     let d = dir.to_str().unwrap();
-    assert_eq!(run(&["--lists", d]).status.code(), Some(2));
-    assert_eq!(run(&["--lists", d, "bogus"]).status.code(), Some(2));
+    let o = run(&["--lists", d]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stdout(&o).contains("Usage: apt-cache"));
+    assert_eq!(run(&["--lists", d, "bogus"]).status.code(), Some(100));
+    // `--lists` mode routes through the SigmaOS lists handlers, which
+    // report a missing search pattern via usage (exit 2).
     assert_eq!(run(&["--lists", d, "search"]).status.code(), Some(2));
 }

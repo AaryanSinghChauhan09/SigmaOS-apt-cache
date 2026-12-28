@@ -1727,26 +1727,71 @@ fn load_config_path(cfg: &mut Config, path: &str, depth: usize) {
     parse_config_text_full(cfg, &text, path, depth, &mut include, &mut index);
 }
 
+/// `debSystem::getDpkgStatusLocation` — dpkg status path derived from
+/// `Dir`/`Dir::State` (state dirs ending in `/apt` map to `dpkg`).
+fn dpkg_status_location(cfg: &Config) -> String {
+    let dir = cfg.find("Dir", "/");
+    let cnfstatedir = cfg.find("Dir::State", "var/lib/apt");
+    let mut statedir = String::new();
+    if let Some(s) = cnfstatedir.strip_suffix("/apt/") {
+        statedir = s.to_string();
+    } else if let Some(s) = cnfstatedir.strip_suffix("/apt") {
+        statedir = s.to_string();
+    }
+    let state = if statedir.is_empty() {
+        "var/lib/dpkg".to_string()
+    } else {
+        format!("{statedir}/dpkg")
+    };
+    let combined = if state.starts_with('/') {
+        format!("{state}/status")
+    } else {
+        format!("{}/{}/status", dir.trim_end_matches('/'), state)
+    };
+    fl_normalize(&combined)
+}
+
 /// Build the effective system `Configuration` like `pkgInitConfig`:
 /// builtin init ops with `@ARCH@`/`@BINARY@`/`@STATUS@` placeholders
 /// resolved, then `Dir::Etc::parts` (apt.conf.d) and `Dir::Etc::main`
 /// in upstream read order, then the system ops.
-/// Command-line `-o`/`--option` overrides (`Conf->Set` in
-/// cmndline.cc). Applied at the end of [`system_config`] so they win
-/// over every config file, matching upstream ordering (pkgInitConfig
-/// runs before `CmdL.Parse`).
-static CLI_OVERRIDES: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::BTreeMap<String, String>>,
-> = std::sync::OnceLock::new();
+/// Command-line configuration mutations in argv order — `-c` file
+/// loads and `Conf->Set` calls interleaved exactly like upstream
+/// `CommandLine::Parse`/`HandleOpt` (a `-c` file loaded between two
+/// `-o` options must see the earlier `-o` and be overridable by the
+/// later one).
+#[derive(Debug)]
+enum CliEvent {
+    /// `-c`/`--config-file` → `ReadConfigFile`.
+    File(String),
+    /// `Conf->Set` from `-o`, command options, or `InitOutput`.
+    Set(String, String),
+}
 
-/// Record a `-o Name=Value` override. Later duplicates replace earlier
-/// ones, like repeated `Conf->Set` calls.
+static CLI_EVENTS: std::sync::OnceLock<std::sync::Mutex<Vec<CliEvent>>> =
+    std::sync::OnceLock::new();
+
+fn cli_events() -> &'static std::sync::Mutex<Vec<CliEvent>> {
+    CLI_EVENTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Record a `Conf->Set` — `-o Name=Value`, command options like
+/// `--target-release`, or `InitOutput`'s quiet default. Repeated sets
+/// apply in order; `::`-terminated names append list items like
+/// upstream `Configuration::Lookup`.
 pub fn cli_override(name: &str, value: &str) {
-    CLI_OVERRIDES
-        .get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+    cli_events()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(name.to_string(), value.to_string());
+        .push(CliEvent::Set(name.to_string(), value.to_string()));
+}
+
+/// Record a `-c`/`--config-file` argument for [`system_config`].
+pub fn cli_config_file(path: &str) {
+    cli_events()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(CliEvent::File(path.to_string()));
 }
 
 /// `pkgInitConfig` + `BinarySpecificConfiguration` + command-line
@@ -1774,6 +1819,14 @@ pub fn system_config() -> Config {
     load_config_path(&mut cfg, &format!("{parts}/"), 0);
     let main = cfg.find_file("Dir::Etc::main", "/etc/apt/apt.conf");
     load_config_path(&mut cfg, &main, 0);
+    // `debSystem::Initialize` — runs at system init, before command-line
+    // parsing: extended_states + dpkg binary defaults, and the
+    // dpkg status location when not configured.
+    cfg.cnd_set("Dir::State::extended_states", "extended_states");
+    if !cfg.exists("Dir::State::status") {
+        cfg.set("Dir::State::status", &dpkg_status_location(&cfg));
+    }
+    cfg.cnd_set("Dir::Bin::dpkg", "/usr/bin/dpkg");
     for &(name, value, cnd) in crate::defaults::SYSTEM_OPS {
         if cnd {
             cfg.cnd_set(name, value);
@@ -1781,10 +1834,23 @@ pub fn system_config() -> Config {
             cfg.set(name, value);
         }
     }
-    if let Some(overrides) = CLI_OVERRIDES.get() {
-        let map = overrides.lock().unwrap_or_else(|e| e.into_inner());
-        for (name, value) in map.iter() {
-            cfg.set(name, value);
+    // `CommandLine::Parse` events replayed in argv order — `-c` file
+    // loads and `Conf->Set` calls interleaved like upstream.
+    if let Some(events) = CLI_EVENTS.get() {
+        let events: Vec<CliEvent> = events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|e| match e {
+                CliEvent::File(p) => CliEvent::File(p.clone()),
+                CliEvent::Set(n, v) => CliEvent::Set(n.clone(), v.clone()),
+            })
+            .collect();
+        for ev in events {
+            match ev {
+                CliEvent::File(path) => load_config_path(&mut cfg, &path, 0),
+                CliEvent::Set(name, value) => cfg.set(&name, &value),
+            }
         }
     }
     cfg

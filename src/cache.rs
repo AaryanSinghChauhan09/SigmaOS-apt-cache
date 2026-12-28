@@ -1147,6 +1147,10 @@ impl Cache {
     pub fn ver_next_in_srcver(&self, ver: u32) -> u32 {
         self.u32(ver as usize * VER_SZ + off::VER_NEXT_IN_SRCVER)
     }
+    /// `Ver.PhasedUpdatePercentage()` — the Version::Extra side record.
+    pub fn ver_phased(&self, ver: u32) -> u8 {
+        self.extra(self.ver_d(ver)).0
+    }
 
     // DependencyData fields.
     pub fn dd_version(&self, idx: u32) -> Option<&str> {

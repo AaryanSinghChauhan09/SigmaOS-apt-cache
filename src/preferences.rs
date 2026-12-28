@@ -12,7 +12,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::cache::{flag, Cache};
-use crate::util::fnmatch;
 
 /// pkgPolicy NEVER_PIN (std::numeric_limits<short>::min()).
 pub const NEVER_PIN: i32 = i16::MIN as i32;
@@ -87,8 +86,17 @@ pub enum PrefError {
     Io(std::io::Error),
     /// Record without a `Package:` header.
     MissingPackage(String),
-    /// `Pin-Priority` missing, non-numeric, zero, or out of i16 range.
+    /// `Pin-Priority` missing, zero, or non-numeric — upstream's
+    /// "No priority (or zero) specified for pin".
     BadPriority(String),
+    /// Priority parses but is outside the i16 pin range (or the
+    /// integer itself overflowed i32, which also queues a
+    /// "Cannot convert" error upstream).
+    OutOfRangePriority {
+        file: String,
+        value: String,
+        convert_error: bool,
+    },
     /// `Pin-Priority: never` on a non-`*` Package record.
     NeverNotGlobal(String),
 }
@@ -102,6 +110,12 @@ impl std::fmt::Display for PrefError {
             }
             Self::BadPriority(file) => {
                 write!(f, "{file}: bad or out-of-range Pin-Priority")
+            }
+            Self::OutOfRangePriority { file, value, .. } => {
+                write!(
+                    f,
+                    "{file}: Value {value} is outside the range of valid pin priorities"
+                )
             }
             Self::NeverNotGlobal(file) => {
                 write!(f, "{file}: 'Pin-Priority: never' requires 'Package: *'")
@@ -148,10 +162,10 @@ fn parse_pkg_spec(raw: &str) -> PkgSpec {
             name: name.to_string(),
         };
     }
-    if name == "*" {
-        return PkgSpec::All;
-    }
-    // apt expands `/regex/` and `*?[` patterns over all groups.
+    // apt expands `/regex/` and `*?[` patterns over all groups — a `*`
+    // inside a multi-name Package field is such a pattern (only a
+    // sole `Package: *` record becomes a Defaults pin; the caller
+    // handles that case before reaching here).
     let is_pattern = (name.starts_with('/') && name.ends_with('/') && name.len() >= 2)
         || name.contains(['*', '?', '[']);
     if is_pattern {
@@ -177,25 +191,124 @@ fn parse_pin_value(value: &str) -> Option<(PinType, String)> {
     Some((ty, data))
 }
 
-/// Parse `Pin-Priority` — `never` maps to NEVER_PIN (global records only),
-/// integers must be nonzero and fit i16; literal -32768 clamps to -32767
-/// like apt.
+/// `strtol` base-10 prefix semantics (`pkgTagSection::FindI`):
+/// optional sign, digits, trailing junk ignored; no digits yields the
+/// Default (0); overflow clamps to LONG_MIN/LONG_MAX and flags.
+fn strtol_prefix(v: &str) -> (i64, bool) {
+    let b = v.as_bytes();
+    let mut i = 0;
+    let mut neg = false;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        neg = b[i] == b'-';
+        i += 1;
+    }
+    let digits = i;
+    let mut mag: u128 = 0;
+    let mut overflow = false;
+    let limit = if neg {
+        i64::MAX as u128 + 1
+    } else {
+        i64::MAX as u128
+    };
+    while i < b.len() && b[i].is_ascii_digit() {
+        mag = mag
+            .saturating_mul(10)
+            .saturating_add(u128::from(b[i] - b'0'));
+        if mag > limit {
+            overflow = true;
+        }
+        i += 1;
+    }
+    if i == digits {
+        return (0, false);
+    }
+    if overflow {
+        return (if neg { i64::MIN } else { i64::MAX }, true);
+    }
+    let val = mag as i128;
+    ((if neg { -val } else { val }) as i64, false)
+}
+
+/// Parse `Pin-Priority` with upstream `ReadPinFile` semantics:
+/// `never` is a case-sensitive compare, valid only on `Package: *`
+/// records; integers use `FindI`/strtol rules, must be nonzero and
+/// fit i16 (a literal -32768 silently clamps to -32767).
 fn parse_priority(value: &str, is_global: bool, file: &str) -> Result<i32, PrefError> {
     let v = value.trim();
-    if v.eq_ignore_ascii_case("never") {
-        if !is_global {
-            return Err(PrefError::NeverNotGlobal(file.to_string()));
-        }
-        return Ok(NEVER_PIN);
+    if v == "never" {
+        return if is_global {
+            Ok(NEVER_PIN)
+        } else {
+            Err(PrefError::NeverNotGlobal(file.to_string()))
+        };
     }
-    let p: i32 = v
-        .parse()
-        .map_err(|_| PrefError::BadPriority(file.to_string()))?;
-    let p = if p == NEVER_PIN { NEVER_PIN + 1 } else { p };
-    if p == 0 || p < i16::MIN as i32 || p > i16::MAX as i32 {
+    let (num, overflow) = strtol_prefix(v);
+    // FindI errors (and yields its Default) when the value overflows
+    // int; the policy layer then reports the priority out of range.
+    if overflow || num < i64::from(i32::MIN) || num > i64::from(i32::MAX) {
+        return Err(PrefError::OutOfRangePriority {
+            file: file.to_string(),
+            value: v.to_string(),
+            convert_error: true,
+        });
+    }
+    let mut p = num as i32;
+    if p == NEVER_PIN {
+        p = NEVER_PIN + 1;
+    }
+    if p < i16::MIN as i32 || p > i16::MAX as i32 {
+        return Err(PrefError::OutOfRangePriority {
+            file: file.to_string(),
+            value: v.to_string(),
+            convert_error: false,
+        });
+    }
+    if p == 0 {
         return Err(PrefError::BadPriority(file.to_string()));
     }
     Ok(p)
+}
+
+/// `strerror(errno)` text without the ` (os error N)` suffix that
+/// Rust's `io::Error` Display appends.
+fn os_error_string(e: &std::io::Error) -> String {
+    let s = e.to_string();
+    if let Some(pos) = s.rfind(" (os error ") {
+        s[..pos].to_string()
+    } else {
+        s
+    }
+}
+
+/// The upstream `E:` messages a record error queues — `ReadPinFile`
+/// reports them and ends the file.
+fn pref_error_texts(e: &PrefError) -> Vec<String> {
+    match e {
+        PrefError::Io(e) => vec![format!("cannot read preferences: {e}")],
+        PrefError::MissingPackage(file) => vec![format!(
+            "Invalid record in the preferences file {file}, no Package header"
+        )],
+        PrefError::BadPriority(_) => {
+            vec!["No priority (or zero) specified for pin".to_string()]
+        }
+        PrefError::OutOfRangePriority {
+            file,
+            value,
+            convert_error,
+        } => {
+            let mut msgs = Vec::new();
+            if *convert_error {
+                msgs.push(format!("Cannot convert {value} to integer: out of range"));
+            }
+            msgs.push(format!(
+                "{file}: Value {value} is outside the range of valid pin priorities (-32768 to 32767)"
+            ));
+            msgs
+        }
+        PrefError::NeverNotGlobal(file) => vec![format!(
+            "{file}: The special 'Pin-Priority: never' can only be used for 'Package: *' records"
+        )],
+    }
 }
 
 /// Parse one deb822-style record body into zero or more pins.
@@ -233,19 +346,40 @@ fn record_pins(stanza: &str, file: &str) -> Result<Vec<Pin>, PrefError> {
     let Some(pin_value) = get("Pin") else {
         return Ok(Vec::new());
     };
+    // `Package: *` clears Name upstream, which forbids the
+    // version/source-version pin types (they require a named package).
+    let global = package.trim() == "*";
+    let pin_value = pin_value.trim();
+    let word_end = pin_value
+        .find(char::is_whitespace)
+        .unwrap_or(pin_value.len());
+    let word = &pin_value[..word_end];
+    let named_only =
+        word.eq_ignore_ascii_case("version") || word.eq_ignore_ascii_case("source-version");
     let Some((ty, data)) = parse_pin_value(pin_value) else {
         // Unknown pin type: apt warns and skips the record.
+        crate::err::warning(format!("Did not understand pin type {word}"));
         return Ok(Vec::new());
     };
+    if named_only && global {
+        crate::err::warning(format!("Did not understand pin type {word}"));
+        return Ok(Vec::new());
+    }
     let Some(prio_value) = get("Pin-Priority") else {
         return Err(PrefError::BadPriority(file.to_string()));
     };
+    // Upstream validates Pin-Priority once per record, before
+    // CreatePin runs for each package name; `never` is allowed only
+    // when the whole Package field is `*`.
+    let priority = parse_priority(prio_value, global, file)?;
     let names: Vec<&str> = package.split_whitespace().collect();
     let mut out = Vec::with_capacity(names.len());
     for name in names {
-        let spec = parse_pkg_spec(name);
-        let is_global = matches!(spec, PkgSpec::All);
-        let priority = parse_priority(prio_value, is_global, file)?;
+        let spec = if global {
+            PkgSpec::All
+        } else {
+            parse_pkg_spec(name)
+        };
         out.push(Pin {
             spec,
             ty,
@@ -279,41 +413,161 @@ impl Preferences {
         Ok(prefs)
     }
 
-    /// Load a single preferences file.
-    pub fn load_file(path: &Path) -> Result<Self, PrefError> {
-        let text = fs::read_to_string(path)?;
-        Self::parse(&text, &path.display().to_string())
+    /// `ReadPinFile` — records are processed in order; the first
+    /// malformed record queues its `E:` message(s) and ends the file
+    /// early (pins from earlier records are kept).
+    pub fn parse_partial(text: &str, file: &str) -> Self {
+        let mut prefs = Preferences::default();
+        for stanza in text.split("\n\n") {
+            // A stanza with no fields at all is a comment/blank block.
+            if stanza.lines().all(|l| {
+                let t = l.trim_start();
+                t.is_empty() || t.starts_with('#')
+            }) {
+                continue;
+            }
+            match record_pins(stanza, file) {
+                Ok(pins) => {
+                    for pin in pins {
+                        if matches!(pin.spec, PkgSpec::All) {
+                            prefs.file_pins.push(pin);
+                        } else {
+                            prefs.ver_pins.push(pin);
+                        }
+                    }
+                }
+                Err(e) => {
+                    for msg in pref_error_texts(&e) {
+                        crate::err::error(msg);
+                    }
+                    break;
+                }
+            }
+        }
+        prefs
     }
 
-    /// Load every regular file in `dir`, sorted by name — apt's
-    /// ReadPinDir order.
-    pub fn load_dir(dir: &Path) -> Result<Self, PrefError> {
-        let mut files: Vec<PathBuf> = fs::read_dir(dir)?
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .collect();
+    /// `ReadPinFile` — a missing file is skipped silently, an
+    /// unreadable one queues `W: Unable to read`, and record errors
+    /// queue `E:` messages without failing the load.
+    pub fn load_file(path: &Path) -> Self {
+        if !path.is_file() {
+            return Self::default();
+        }
+        match fs::read(path) {
+            Ok(bytes) => Self::parse_partial(
+                &String::from_utf8_lossy(&bytes),
+                &path.display().to_string(),
+            ),
+            Err(e) => {
+                crate::err::warning(format!(
+                    "Unable to read {} - open ({}: {})",
+                    path.display(),
+                    e.raw_os_error().unwrap_or(0),
+                    os_error_string(&e)
+                ));
+                Self::default()
+            }
+        }
+    }
+
+    /// `ReadPinDir` — every `*.pref` or extensionless regular file in
+    /// `dir`, sorted by name; skipped entries and per-file errors are
+    /// reported but never stop the scan.
+    pub fn load_dir(dir: &Path) -> Self {
+        let mut prefs = Self::default();
+        if !dir.is_dir() {
+            if dir != Path::new("/dev/null") {
+                crate::err::warning(format!("Unable to read {}", dir.display()));
+            }
+            return prefs;
+        }
+        let mut files: Vec<PathBuf> = Vec::new();
+        let entries = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                crate::err::warning(format!(
+                    "Unable to read {} - opendir ({}: {})",
+                    dir.display(),
+                    e.raw_os_error().unwrap_or(0),
+                    os_error_string(&e)
+                ));
+                return prefs;
+            }
+        };
+        for ent in entries.flatten() {
+            let name = ent.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = ent.path();
+            // GetListOfFilesInDir(dir, "pref", sort, allow-no-ext):
+            // accepts `.pref` and extensionless names only.
+            let ext_ok = match name.rfind('.') {
+                None => true,
+                Some(i) => matches!(&name[i + 1..], "pref" | ""),
+            };
+            if path.is_dir() {
+                // Directories are skipped silently unless their name
+                // would otherwise be accepted.
+                if ext_ok {
+                    crate::err::notice(format!(
+                        "Ignoring '{name}' in directory '{}' as it is not a regular file",
+                        dir.display()
+                    ));
+                }
+                continue;
+            }
+            if !path.is_file() {
+                crate::err::notice(format!(
+                    "Ignoring '{name}' in directory '{}' as it is not a regular file",
+                    dir.display()
+                ));
+                continue;
+            }
+            if !ext_ok {
+                crate::err::notice(format!(
+                    "Ignoring file '{name}' in directory '{}' as it has an invalid filename extension",
+                    dir.display()
+                ));
+                continue;
+            }
+            files.push(path);
+        }
         files.sort();
-        let mut prefs = Preferences::default();
         for f in files {
-            prefs.merge(Self::load_file(&f)?);
+            prefs.merge(Self::load_file(&f));
         }
-        Ok(prefs)
+        prefs
     }
 
-    /// Load `etc/preferences` then `etc/preferences.d/*` — apt's
-    /// Dir::Etc::preferences + Dir::Etc::preferencesparts order.
-    pub fn load_etc(etc: &Path) -> Result<Self, PrefError> {
-        let mut prefs = Preferences::default();
-        let main = etc.join("preferences");
-        if main.is_file() {
-            prefs.merge(Self::load_file(&main)?);
-        }
-        let parts = etc.join("preferences.d");
-        if parts.is_dir() {
-            prefs.merge(Self::load_dir(&parts)?);
-        }
-        Ok(prefs)
+    /// `BuildPolicy`'s file selection: `Dir::Etc::Preferences` (via
+    /// FindFile) followed by every file in `Dir::Etc::PreferencesParts`
+    /// (via FindDir).
+    pub fn load_system() -> Self {
+        let cfg = crate::config::system_config();
+        let file = cfg.find_file("Dir::Etc::Preferences", "");
+        let mut prefs = Self::load_file(Path::new(&file));
+        let dir = cfg.find_dir("Dir::Etc::PreferencesParts", "/dev/null");
+        prefs.merge(Self::load_dir(Path::new(dir.trim_end_matches('/'))));
+        prefs
+    }
+
+    /// `pkgPolicy::CreatePin(Release, "", data, 990)` — the
+    /// `APT::Default-Release` override. The pin lands at the head of
+    /// the defaults table: the policy constructor runs before the pin
+    /// files are read, so it claims matching files first.
+    pub fn prepend_default_release(&mut self, data: String) {
+        self.file_pins.insert(
+            0,
+            Pin {
+                spec: PkgSpec::All,
+                ty: PinType::Release,
+                data,
+                priority: 990,
+            },
+        );
     }
 
     /// Append another preferences file's pins after the existing ones
@@ -337,10 +591,10 @@ impl Preferences {
             let rls = cache.pf_release(pf);
             if rls != 0 {
                 let f = cache.rls_flags(rls);
-                if f & 0b01 != 0 {
-                    1 // ReleaseFileFlags::NotAutomatic
-                } else if f & 0b10 != 0 {
+                if f & 0b10 != 0 {
                     100 // ReleaseFileFlags::ButAutomaticUpgrades
+                } else if f & 0b01 != 0 {
+                    1 // ReleaseFileFlags::NotAutomatic
                 } else {
                     500
                 }
@@ -394,6 +648,26 @@ impl Preferences {
         } else {
             best
         }
+    }
+
+    /// `pkgPolicy::GetPriority(ver, ConsiderFiles=false)` — the
+    /// version-pin-only priority `apt-cache policy`'s "Pinned
+    /// packages" section uses: first matching pin (never → NEVER_PIN),
+    /// else 0 when no pin applies or every file is `never`.
+    pub fn version_pin_priority(&self, cache: &Cache, ver: u32) -> i32 {
+        if let Some(pin) = self.ver_pins.iter().find(|p| ver_pin_match(cache, p, ver)) {
+            if pin.priority == NEVER_PIN {
+                return NEVER_PIN;
+            }
+            if cache
+                .ver_files(ver)
+                .iter()
+                .any(|(pf, _)| self.file_priority(cache, *pf) != NEVER_PIN)
+            {
+                return pin.priority;
+            }
+        }
+        0
     }
 
     /// pkgPolicy::GetPriority for a volatile `.deb` record. Upstream
@@ -464,7 +738,7 @@ fn volatile_spec_match(spec: &PkgSpec, name: &str, arch: &str, native: &str) -> 
         PkgSpec::Source { .. } => false,
         PkgSpec::Name { name: n, arch: a } => n == name && arch_ok(a.as_deref()),
         PkgSpec::Pattern { pat, arch: a } => {
-            (name == pat.trim_matches('/') || fnmatch(pat, name)) && arch_ok(a.as_deref())
+            expression_matches(pat, Some(name)) && arch_ok(a.as_deref())
         }
     }
 }
@@ -536,7 +810,7 @@ fn volatile_pin_match(pin: &Pin, name: &str, version: &str, arch: &str, native: 
 
 /// pkgVersionMatch::ExpressionMatches — `/re/` compiles a POSIX ERE
 /// (REG_EXTENDED|REG_ICASE); anything else is fnmatch(FNM_CASEFOLD).
-fn expression_matches(pattern: &str, text: Option<&str>) -> bool {
+pub fn expression_matches(pattern: &str, text: Option<&str>) -> bool {
     let Some(text) = text else {
         return false;
     };
@@ -698,8 +972,7 @@ fn spec_matches_pkg(cache: &Cache, spec: &PkgSpec, ver: u32) -> bool {
         }
         PkgSpec::Name { name, arch } => gname == name && arch_matches(cache, arch.as_deref(), pkg),
         PkgSpec::Pattern { pat, arch } => {
-            (gname == pat.trim_matches('/') || fnmatch(pat, gname))
-                && arch_matches(cache, arch.as_deref(), pkg)
+            expression_matches(pat, Some(gname)) && arch_matches(cache, arch.as_deref(), pkg)
         }
     }
 }

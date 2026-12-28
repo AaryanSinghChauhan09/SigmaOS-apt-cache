@@ -128,6 +128,12 @@ impl TagSection {
         Some(&self.data[s..e])
     }
 
+    /// `pkgTagSection::GetSection` raw bytes — the stanza text through
+    /// its single trimmed trailing newline (`debSrcRecordParser::AsStr`).
+    pub fn raw(&self) -> &[u8] {
+        &self.data[self.offset..self.offset + self.size]
+    }
+
     /// `pkgTagSection::FindS`.
     pub fn find_s(&self, name: &str) -> String {
         self.find(name).unwrap_or("").to_string()
@@ -298,6 +304,15 @@ impl TagFile {
     /// Current stream offset (`pkgTagFile::Offset`).
     pub fn tell(&self) -> usize {
         self.offset
+    }
+
+    /// `pkgTagFile::Jump(Offset)` for seekable streams — resets the scan
+    /// position. Callers must only use this when the underlying fd is
+    /// seekable (upstream `Seek` fails on decompressor pipes and the
+    /// jump is silently ignored, leaving the cursor in place).
+    pub fn jump(&mut self, offset: usize) {
+        self.pos = offset;
+        self.offset = offset;
     }
 
     /// `pkgTagFile::Step` — advance to the next stanza.

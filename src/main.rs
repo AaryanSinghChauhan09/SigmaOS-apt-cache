@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use sigmaos_apt_cache::config;
+use sigmaos_apt_cache::err;
 use sigmaos_apt_cache::{deb, util};
 use sigmaos_apt_cache::{load_dir, PackageCache};
 
@@ -21,6 +22,89 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("apt-cache: {msg}");
     ExitCode::FAILURE
 }
+
+/// Rust ignores `SIGPIPE` (unlike the reference implementation, which
+/// dies on it). When a `print!`/`println!`/`eprint!` hits EPIPE the
+/// std macros panic; map that panic to exit 141 — the same status a
+/// caller observes from signal death. `#![forbid(unsafe_code)]`
+/// prevents resetting the signal disposition, so this is the safe
+/// equivalent.
+fn install_sigpipe_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let broken_pipe = std::io::Error::last_os_error().kind() == std::io::ErrorKind::BrokenPipe;
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        if broken_pipe && msg.contains("failed printing to") {
+            std::process::exit(141);
+        }
+        prev(info);
+    }));
+}
+
+/// `Write` wrapper reproducing the reference implementation's
+/// SIGPIPE death for the buffered-output paths: a broken pipe exits
+/// 141 immediately instead of surfacing an `Err` that callers may
+/// legitimately ignore.
+struct SigpipeWriter<W: std::io::Write>(W);
+
+impl<W: std::io::Write> SigpipeWriter<W> {
+    fn new(inner: W) -> Self {
+        Self(inner)
+    }
+    fn map_err(e: std::io::Error) -> std::io::Error {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(141);
+        }
+        e
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for SigpipeWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf).map_err(Self::map_err)
+    }
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.0.write_all(buf).map_err(Self::map_err)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush().map_err(Self::map_err)
+    }
+}
+
+/// `ShowCommonHelp`/`ShowHelp` output for `apt-cache` — byte-identical
+/// to the reference `apt-cache help` text.
+const APT_CACHE_HELP: &str = concat!(
+    "apt 3.2.2 (amd64)\n",
+    "Usage: apt-cache [options] command\n",
+    "       apt-cache [options] show pkg1 [pkg2 ...]\n",
+    "\n",
+    "apt-cache queries and displays available information about installed\n",
+    "and installable packages. It works exclusively on the data acquired\n",
+    "into the local cache via the 'update' command of e.g. apt-get. The\n",
+    "displayed information may therefore be outdated if the last update was\n",
+    "too long ago, but in exchange apt-cache works independently of the\n",
+    "availability of the configured sources (e.g. offline).\n",
+    "\n",
+    "Most used commands:\n",
+    "  showsrc - Show source records\n",
+    "  search - Search the package list for a regex pattern\n",
+    "  depends - Show raw dependency information for a package\n",
+    "  rdepends - Show reverse dependency information for a package\n",
+    "  show - Show a readable record for the package\n",
+    "  pkgnames - List the names of all packages in the system\n",
+    "  policy - Show policy settings\n",
+    "\n",
+    "See apt-cache(8) for more information about the available commands.\n",
+    "Configuration options and syntax is detailed in apt.conf(5).\n",
+    "Information about how to configure sources can be found in sources.list(5).\n",
+    "Package and version choices can be expressed via apt_preferences(5).\n",
+    "Security details are available in apt-secure(8).\n",
+);
 
 const USAGE: &str = "usage: apt-cache [--lists DIR] <command>\n\
          \n\
@@ -39,41 +123,36 @@ const USAGE: &str = "usage: apt-cache [--lists DIR] <command>\n\
          \x20                   --no-preferences (ignore /etc/apt/preferences*)\n\
          \x20 gencaches          build the pkgcache.bin/srcpkgcache.bin caches";
 
-fn usage() -> ! {
-    eprintln!("{USAGE}");
-    std::process::exit(2);
-}
-
-fn help() -> ! {
-    println!("{USAGE}");
-    std::process::exit(0);
-}
-
-fn load_cache(args: &[String]) -> Result<(PackageCache, Vec<String>), ExitCode> {
-    let mut lists_dir = std::env::var("SIGMAOS_APT_LISTS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(DEFAULT_LISTS));
-    let mut pkgcache: Option<String> = None;
-    let mut arch: Option<String> = None;
-    let mut rest: Vec<String> = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--lists" => match it.next() {
-                Some(d) => lists_dir = PathBuf::from(d),
-                None => return Err(fail("--lists requires a directory")),
-            },
-            "--pkgcache" => match it.next() {
-                Some(p) => pkgcache = Some(p.clone()),
-                None => return Err(fail("--pkgcache requires a file")),
-            },
-            "--arch" => match it.next() {
-                Some(v) => arch = Some(v.clone()),
-                None => return Err(fail("--arch requires a value")),
-            },
-            _ => rest.push(a.clone()),
+/// Lists-mode loader (`--lists`/`--pkgcache`/`--arch` SigmaOS flags,
+/// now config keys). `files` are the pure positional args.
+fn load_cache(files: &[String]) -> Result<(PackageCache, Vec<String>), ExitCode> {
+    let cfg = config::system_config();
+    let lists_dir = {
+        let v = cfg.find("SigmaOS::Lists", "");
+        if !v.is_empty() {
+            PathBuf::from(v)
+        } else {
+            std::env::var("SIGMAOS_APT_LISTS")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from(DEFAULT_LISTS))
         }
-    }
+    };
+    let pkgcache = {
+        let v = cfg.find("SigmaOS::Pkgcache", "");
+        if v.is_empty() {
+            None
+        } else {
+            Some(v)
+        }
+    };
+    let arch = {
+        let v = cfg.find("SigmaOS::Arch", "");
+        if v.is_empty() {
+            None
+        } else {
+            Some(v)
+        }
+    };
     let cache = if let Some(path) = pkgcache {
         let mut cfg = config::system_config();
         if let Some(a) = arch {
@@ -89,7 +168,7 @@ fn load_cache(args: &[String]) -> Result<(PackageCache, Vec<String>), ExitCode> 
             Err(e) => return Err(fail(format!("cannot load {}: {e}", lists_dir.display()))),
         }
     };
-    Ok((cache, rest))
+    Ok((cache, files.to_vec()))
 }
 
 fn print_record(rec: &sigmaos_apt_cache::PackageRecord) {
@@ -115,36 +194,35 @@ fn print_record(rec: &sigmaos_apt_cache::PackageRecord) {
 }
 
 /// `apt-cache pkgcache` — decode pkgcache.bin header + integrity hash.
-fn cmd_pkgcache(args: &[String]) -> ExitCode {
+/// `files` is `CmdL.FileList + 1` (at most one positional FILE).
+fn cmd_pkgcache(files: &[String]) -> ExitCode {
     let mut path = PathBuf::from(DEFAULT_PKCACHE);
     let mut have_path = false;
-    let mut arch: Option<String> = None;
-    let mut apt_version: Option<String> = None;
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--arch" => match it.next() {
-                Some(v) => arch = Some(v.clone()),
-                None => return fail("--arch requires a value"),
-            },
-            "--apt-version" => match it.next() {
-                Some(v) => apt_version = Some(v.clone()),
-                None => return fail("--apt-version requires a value"),
-            },
-            s if !s.starts_with('-') && !have_path => {
-                path = PathBuf::from(s);
-                have_path = true;
-            }
-            s if !s.starts_with('-') => {
-                eprintln!("apt-cache: unexpected argument: {s}");
-                return usage_code();
-            }
-            _ => {
-                eprintln!("apt-cache: unknown option: {a}");
-                return usage_code();
-            }
+    for s in files {
+        if have_path {
+            eprintln!("apt-cache: unexpected argument: {s}");
+            return usage_code();
         }
+        path = PathBuf::from(s);
+        have_path = true;
     }
+    let cfg_cli = config::system_config();
+    let arch = {
+        let v = cfg_cli.find("SigmaOS::Arch", "");
+        if v.is_empty() {
+            None
+        } else {
+            Some(v)
+        }
+    };
+    let apt_version = {
+        let v = cfg_cli.find("SigmaOS::AptVersion", "");
+        if v.is_empty() {
+            None
+        } else {
+            Some(v)
+        }
+    };
     let mut cfg = config::system_config();
     if let Some(a) = arch {
         cfg.set("APT::Architecture", &a);
@@ -232,46 +310,47 @@ struct PkgOpts {
     sources_dir: Option<PathBuf>,
 }
 
-/// Shared option parsing for pkgcache-backed commands: `--pkgcache FILE`,
-/// `--arch ARCH`, `--preferences FILE` (repeatable), `--no-preferences`,
-/// `--sources DIR`, plus positional args.
+/// Shared option state for pkgcache-backed commands. `args` is
+/// `CmdL.FileList + 1` (pure positional args); the SigmaOS extension
+/// flags were consumed by `parse_command_line` into the config.
 fn parse_pkgcache_opts(args: &[String]) -> Result<PkgOpts, ExitCode> {
-    let mut path = DEFAULT_PKCACHE.to_string();
-    let mut arch = None;
-    let mut pos = Vec::new();
-    let mut prefs = PrefOpts::default();
-    let mut sources_dir = None;
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--pkgcache" => match it.next() {
-                Some(p) => path = p.clone(),
-                None => return Err(fail("--pkgcache requires a file")),
-            },
-            "--arch" => match it.next() {
-                Some(v) => arch = Some(v.clone()),
-                None => return Err(fail("--arch requires a value")),
-            },
-            "--preferences" => match it.next() {
-                Some(p) => prefs.files.push(PathBuf::from(p)),
-                None => return Err(fail("--preferences requires a file")),
-            },
-            "--no-preferences" => prefs.disabled = true,
-            "--sources" => match it.next() {
-                Some(d) => sources_dir = Some(PathBuf::from(d)),
-                None => return Err(fail("--sources requires a directory")),
-            },
-            s if !s.starts_with('-') => pos.push(s.to_string()),
-            _ => {
-                eprintln!("apt-cache: unknown option: {a}");
-                return Err(usage_code());
-            }
+    let cfg = config::system_config();
+    let path = {
+        let v = cfg.find("SigmaOS::Pkgcache", "");
+        if v.is_empty() {
+            DEFAULT_PKCACHE.to_string()
+        } else {
+            v
         }
-    }
+    };
+    let arch = {
+        let v = cfg.find("SigmaOS::Arch", "");
+        if v.is_empty() {
+            None
+        } else {
+            Some(v)
+        }
+    };
+    let prefs = PrefOpts {
+        disabled: cfg.find_b("SigmaOS::NoPreferences", false),
+        files: cfg
+            .subtree_values("SigmaOS::Preferences")
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
+    };
+    let sources_dir = {
+        let v = cfg.find("SigmaOS::Sources", "");
+        if v.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(v))
+        }
+    };
     Ok(PkgOpts {
         pkgcache: path,
         arch,
-        pos,
+        pos: args.to_vec(),
         prefs,
         sources_dir,
     })
@@ -287,26 +366,22 @@ struct PrefOpts {
 }
 
 /// Load preferences: explicit files in order, else the system
-/// `/etc/apt/preferences{,.d}` tree (Dir::Etc::preferences[parts]).
-fn load_preferences(
-    opts: &PrefOpts,
-) -> Result<sigmaos_apt_cache::preferences::Preferences, ExitCode> {
+/// `Dir::Etc::Preferences` + `Dir::Etc::PreferencesParts` files
+/// (`BuildPolicy`'s `ReadPinFile`/`ReadPinDir`). Pin-file problems
+/// queue `E:`/`W:` messages upstream-style and never fail the load.
+fn load_preferences(opts: &PrefOpts) -> sigmaos_apt_cache::preferences::Preferences {
     use sigmaos_apt_cache::preferences::Preferences;
     if opts.disabled {
-        return Ok(Preferences::default());
+        return Preferences::default();
     }
     if !opts.files.is_empty() {
         let mut prefs = Preferences::default();
         for f in &opts.files {
-            match Preferences::load_file(f) {
-                Ok(p) => prefs.merge(p),
-                Err(e) => return Err(fail(format!("{}: {e}", f.display()))),
-            }
+            prefs.merge(Preferences::load_file(f));
         }
-        return Ok(prefs);
+        return prefs;
     }
-    let etc = PathBuf::from("/etc/apt");
-    Preferences::load_etc(&etc).map_err(|e| fail(format!("cannot load {etc:?}: {e}")))
+    Preferences::load_system()
 }
 
 fn decode_pkgcache(
@@ -325,6 +400,79 @@ fn decode_pkgcache(
     }
     sigmaos_apt_cache::cache::decode(path, &cfg)
         .map_err(|e| fail(format!("cannot decode {path}: {e:?}")))
+}
+
+/// `pkgPolicy::pkgPolicy` — the `APT::Default-Release` master override.
+/// The value must name an available release (matched against every
+/// package file's Archive/Codename/Version, or be a `k=v` spec); on
+/// success a `release` pin with priority 990 is prepended to the
+/// defaults table. Queues the upstream error and returns false when
+/// the value names no release.
+fn apply_default_release(
+    prefs: &mut sigmaos_apt_cache::preferences::Preferences,
+    cache: &sigmaos_apt_cache::cache::Cache,
+) -> bool {
+    match check_default_release(cache) {
+        Ok(v) => {
+            if !v.is_empty() {
+                prefs.prepend_default_release(v);
+            }
+            true
+        }
+        Err(()) => false,
+    }
+}
+
+/// The `pkgPolicy` constructor's `APT::Default-Release` handling:
+/// returns the configured value when it names an available release
+/// (or is empty), `Err(())` after queueing the upstream error when it
+/// names none. Callers that only need the validation (not the pin)
+/// use this directly.
+fn check_default_release(cache: &sigmaos_apt_cache::cache::Cache) -> Result<String, ()> {
+    use sigmaos_apt_cache::preferences::expression_matches;
+    let defrel = config::system_config().find("APT::Default-Release", "");
+    if defrel.is_empty() {
+        return Ok(String::new());
+    }
+    let mut found = defrel.len() > 2 && defrel.as_bytes()[1] == b'=';
+    for pf in cache.pkg_files() {
+        let rls = cache.pf_release(pf);
+        // PkgFileIterator::Archive() falls back to Component() when the
+        // file has no ReleaseFile; Codename/Version return NULL.
+        let archive = if rls != 0 {
+            cache.rls_archive(rls)
+        } else {
+            cache.pf_component(pf)
+        };
+        let codename = if rls != 0 {
+            cache.rls_codename(rls)
+        } else {
+            None
+        };
+        let version = if rls != 0 {
+            cache.rls_version(rls)
+        } else {
+            None
+        };
+        if expression_matches(&defrel, archive)
+            || expression_matches(&defrel, codename)
+            || expression_matches(&defrel, version)
+        {
+            found = true;
+            break;
+        }
+    }
+    // "now" is the internal archive name of the status file.
+    if !found && expression_matches(&defrel, Some("now")) {
+        found = true;
+    }
+    if !found {
+        err::error(format!(
+            "The value '{defrel}' is invalid for APT::Default-Release as such a release is not available in the sources"
+        ));
+        return Err(());
+    }
+    Ok(defrel)
 }
 
 /// Origin string for a version's index file, madison-style. Prefers
@@ -428,74 +576,117 @@ fn cmd_policy(args: &[String]) -> ExitCode {
     };
     let (path, arch, pos, sources_dir) = (o.pkgcache, o.arch, o.pos, o.sources_dir);
     let pref_opts = o.prefs;
-    let name = match pos.first() {
-        Some(n) => n.clone(),
-        None => return usage_code(),
-    };
-    let prefs = match load_preferences(&pref_opts) {
-        Ok(p) => p,
-        Err(code) => return code,
-    };
+    let mut prefs = load_preferences(&pref_opts);
     let origins = load_origin_map(sources_dir.as_ref());
     let cache = match decode_pkgcache(&path, arch) {
         Ok(c) => c,
         Err(code) => return code,
     };
-    let grp = cache.find_grp(&name);
-    if grp == 0 {
-        return fail(format!("package not found: {name}"));
+    // pkgPolicy construction — Policy() always builds it (validates
+    // APT::Default-Release and prepends its pin).
+    if !apply_default_release(&mut prefs, &cache) {
+        return dispatch_exit(false);
     }
-    // Policy applies to the preferred (native-arch) package.
-    let pkg = cache.grp_find_preferred_pkg(grp, true, &[], &[]);
-    if pkg == 0 {
-        return fail(format!("package not found: {name}"));
-    }
-    let versions = cache.pkg_versions(pkg);
-    let candidate = get_candidate_ver(&cache, &prefs, pkg);
-    let candidate = if candidate != 0 {
-        Some(candidate)
-    } else {
-        None
-    };
-    let installed_ver = cache.pkg_cur_ver(pkg);
-    let installed = if installed_ver != 0 {
-        cache.ver_str(installed_ver).unwrap_or("?").to_string()
-    } else {
-        "(none)".to_string()
-    };
-    println!("{name}:");
-    println!("  Installed: {installed}");
-    match candidate {
-        Some(v) => println!("  Candidate: {}", cache.ver_str(v).unwrap_or("")),
-        None => println!("  Candidate: (none)"),
-    }
-    println!("  Version table:");
-    for ver in versions {
-        let vstr = cache.ver_str(ver).unwrap_or("");
-        if vstr.is_empty() {
-            continue;
+    // No arguments: "Package files:" + "Pinned packages:" sections.
+    if pos.is_empty() {
+        println!("Package files:");
+        for pf in cache.pkg_files() {
+            if cache.pf_flags(pf) & sigmaos_apt_cache::cache::flag::NO_PACKAGES != 0 {
+                continue;
+            }
+            println!(
+                "{:4} {}",
+                prefs.file_priority(&cache, pf),
+                version_origin(&cache, pf, &origins)
+            );
+            let rel = pf_relstr(&cache, pf);
+            if !rel.is_empty() {
+                println!("     release {rel}");
+            }
+            let rls = cache.pf_release(pf);
+            if rls != 0 {
+                if let Some(site) = cache.rls_site(rls) {
+                    if !site.is_empty() {
+                        println!("     origin {site}");
+                    }
+                }
+            }
         }
-        let prio = prefs.version_priority(&cache, ver);
-        let marker = if installed_ver != 0 && ver == installed_ver {
-            " ***"
-        } else {
-            "    "
-        };
-        println!("{marker} {vstr} {prio}");
-        for (pf, _off) in cache.ver_files(ver) {
-            let fname = cache.pf_file_name(pf).unwrap_or("");
-            if fname == "/var/lib/dpkg/status" {
-                println!("        {} {fname}", prefs.file_priority(&cache, pf));
-            } else {
+        println!("Pinned packages:");
+        for pkg in cache.all_pkgs() {
+            for ver in cache.pkg_versions(pkg) {
+                let prio = prefs.version_pin_priority(&cache, ver);
+                if prio == 0 {
+                    continue;
+                }
                 println!(
-                    "        {} {}",
+                    "     {} -> {} with priority {}",
+                    pkg_fullname(&cache, pkg),
+                    cache.ver_str(ver).unwrap_or(""),
+                    prio
+                );
+            }
+        }
+        return dispatch_exit(true);
+    }
+
+    // PackageList::FromCommandLine — a std::list PackageContainer:
+    // insertion order preserved, duplicates NOT removed. Per argument
+    // the STRING selector chain runs; a total miss queues an
+    // "Unable to locate package" notice (suppressed under quiet).
+    let cfg = config::system_config();
+    let mut resolver = DepResolver::new(&cache, &cfg, &prefs);
+    let mut pkgset: Vec<u32> = Vec::new();
+    for name in &pos {
+        let pkgs = resolver.packages_from_string(name);
+        if pkgs.is_empty() {
+            err::notice(format!("Unable to locate package {name}"));
+        }
+        pkgset.extend(pkgs);
+    }
+
+    for pkg in pkgset {
+        println!("{}:", pkg_fullname(&cache, pkg));
+
+        let cur = cache.pkg_cur_ver(pkg);
+        if cur == 0 {
+            println!("  Installed: (none)");
+        } else {
+            println!("  Installed: {}", cache.ver_str(cur).unwrap_or(""));
+        }
+
+        let cand = get_candidate_ver(&cache, &prefs, pkg);
+        if cand == 0 {
+            println!("  Candidate: (none)");
+        } else {
+            println!("  Candidate: {}", cache.ver_str(cand).unwrap_or(""));
+        }
+
+        println!("  Version table:");
+        for ver in cache.pkg_versions(pkg) {
+            let vstr = cache.ver_str(ver).unwrap_or("");
+            let marker = if cur != 0 && ver == cur {
+                " *** "
+            } else {
+                "     "
+            };
+            let prio = prefs.version_priority(&cache, ver);
+            let phased = cache.ver_phased(ver);
+            if phased != 100 {
+                println!("{marker}{vstr} {prio} (phased {phased}%)");
+            } else {
+                println!("{marker}{vstr} {prio}");
+            }
+            for (pf, _off) in cache.ver_files(ver) {
+                println!(
+                    "       {:4} {}",
                     prefs.file_priority(&cache, pf),
                     version_origin(&cache, pf, &origins)
                 );
             }
         }
     }
-    ExitCode::SUCCESS
+    dispatch_exit(true)
 }
 
 /// pkgCache::CompType — relation symbol for a raw CompareOp byte.
@@ -621,10 +812,17 @@ fn cmd_showauto(args: &[String]) -> ExitCode {
         Ok(v) => v,
         Err(code) => return code,
     };
-    let cache = match decode_pkgcache(&o.pkgcache, o.arch) {
+    let (path, arch) = (o.pkgcache, o.arch);
+    let mut prefs = load_preferences(&o.prefs);
+    let cache = match decode_pkgcache(&path, arch) {
         Ok(c) => c,
         Err(code) => return code,
     };
+    // ShowAuto() always builds the depcache — BuildDepCache fails when
+    // BuildPolicy queued an error (bad pin files), leaving no depcache.
+    if !apply_default_release(&mut prefs, &cache) || err::pending_error() {
+        return dispatch_exit(false);
+    }
     let cfg = config::system_config();
     let auto = load_auto_installed(&cfg, &cache);
     let mut names: Vec<String> = Vec::new();
@@ -651,10 +849,6 @@ fn cmd_unmet(args: &[String]) -> ExitCode {
         Err(code) => return code,
     };
     let (path, arch, pos) = (o.pkgcache, o.arch, o.pos);
-    let prefs = match load_preferences(&o.prefs) {
-        Ok(p) => p,
-        Err(code) => return code,
-    };
     let cache = match decode_pkgcache(&path, arch) {
         Ok(c) => c,
         Err(code) => return code,
@@ -669,6 +863,12 @@ fn cmd_unmet(args: &[String]) -> ExitCode {
             }
         }
     } else {
+        // UnMet() only builds the depcache (→ policy + pin files) for
+        // the CANDIDATE version selection used with package arguments.
+        let mut prefs = load_preferences(&o.prefs);
+        if !apply_default_release(&mut prefs, &cache) {
+            return dispatch_exit(false);
+        }
         for name in &pos {
             let pkg = resolve_pkg(&cache, name);
             if pkg == 0 {
@@ -2296,10 +2496,6 @@ fn cmd_show(args: &[String]) -> ExitCode {
         Ok(v) => v,
         Err(code) => return code,
     };
-    let prefs = match load_preferences(&o.prefs) {
-        Ok(p) => p,
-        Err(code) => return code,
-    };
     let cache = match decode_pkgcache(&o.pkgcache, o.arch) {
         Ok(c) => c,
         Err(code) => return code,
@@ -2321,7 +2517,6 @@ fn cmd_show(args: &[String]) -> ExitCode {
         HashSet::new()
     };
 
-    let mut resolver = DepResolver::new(&cache, &cfg, &prefs);
     // GetAllPackagesAsPseudo + AddIfVolatile: path-like args are
     // registered as volatile index files up front (upstream merges
     // them into the cache before name resolution).
@@ -2329,6 +2524,36 @@ fn cmd_show(args: &[String]) -> ExitCode {
     let (world, vol_fatal, vol_error) = volatile_scan_args(&o.pos, &native);
     if vol_fatal {
         return ExitCode::from(100);
+    }
+    // Upstream only builds the policy (reads pin files, applies
+    // APT::Default-Release) when the depcache is needed — CANDIDATE
+    // selection (!AllVersions) or volatile `.deb` args in ALL mode —
+    // or when DisplayRecordV2 runs (Show::Version >= 2). Plain
+    // `show pkg` in ALL mode never touches preferences.
+    let needs_policy = !all_versions || !world.files.is_empty() || show_ver >= 2;
+    let mut prefs = if needs_policy {
+        load_preferences(&o.prefs)
+    } else {
+        sigmaos_apt_cache::preferences::Preferences::default()
+    };
+    let mut defrel_done = false;
+    if !all_versions || !world.files.is_empty() {
+        // GetDepCache → BuildDepCache → BuildPolicy: any queued error
+        // (bad pin files included) leaves no depcache and ShowPackage
+        // bails before printing.
+        if !apply_default_release(&mut prefs, &cache) || err::pending_error() {
+            return dispatch_exit(false);
+        }
+        defrel_done = true;
+    } else if show_ver >= 2 {
+        // DisplayRecordV2's GetPolicy: the policy object survives pin
+        // errors, so records still print — but an invalid
+        // APT::Default-Release leaves GetPolicy null and the first
+        // record aborts the command.
+        if !apply_default_release(&mut prefs, &cache) {
+            return dispatch_exit(false);
+        }
+        defrel_done = true;
     }
     // Upstream `BuildDepCache`→`BuildPolicy` fails on any pending
     // `_error->Error`. Depcache is needed for CANDIDATE selection
@@ -2338,6 +2563,8 @@ fn cmd_show(args: &[String]) -> ExitCode {
     if vol_error && (!all_versions || !world.files.is_empty()) {
         return ExitCode::from(100);
     }
+
+    let mut resolver = DepResolver::new(&cache, &cfg, &prefs);
 
     let mut items: Vec<ShowItem> = Vec::new();
     let mut virt: Vec<VirtItem> = Vec::new();
@@ -2377,6 +2604,15 @@ fn cmd_show(args: &[String]) -> ExitCode {
     // _error->Notice("No packages found"), which is silent by default.
     // (Virtuals print after the version records — see below.)
 
+    // DisplayRecordV2 calls GetPolicy() per record — the first one
+    // builds the policy and validates APT::Default-Release. Only the
+    // validation matters here: the pin cannot affect output because
+    // candidate selection already ran (ALL mode needs no policy).
+    if !defrel_done && show_ver >= 2 && !items.is_empty() && check_default_release(&cache).is_err()
+    {
+        return dispatch_exit(false);
+    }
+
     // Real package index for each (name, arch) key, for candidate
     // checks on volatile items.
     let real_for_key = |name: &str, arch: &str| -> Option<u32> {
@@ -2407,7 +2643,7 @@ fn cmd_show(args: &[String]) -> ExitCode {
     };
 
     let stdout = std::io::stdout();
-    let mut out = std::io::BufWriter::new(stdout.lock());
+    let mut out = SigpipeWriter::new(std::io::BufWriter::new(stdout.lock()));
     for &item in &items {
         match item {
             ShowItem::Ver(ver) => {
@@ -2445,6 +2681,15 @@ fn cmd_show(args: &[String]) -> ExitCode {
                         Err(_) => return fail("failed writing output"),
                     }
                 } else {
+                    // DisplayRecordV2 calls GetDepCache when the
+                    // record's version is the installed one —
+                    // BuildDepCache fails when policy construction
+                    // queued an error, aborting the command there
+                    // (earlier records stay printed).
+                    let parent = cache.ver_parent_pkg(ver);
+                    if cache.pkg_cur_ver(parent) == ver && err::pending_error() {
+                        return dispatch_exit(false);
+                    }
                     match display_record_v2(
                         &mut resolver,
                         &cfg,
@@ -3044,14 +3289,16 @@ fn cmd_dumpavail(args: &[String]) -> ExitCode {
         Ok(v) => v,
         Err(code) => return code,
     };
-    let prefs = match load_preferences(&o.prefs) {
-        Ok(p) => p,
-        Err(code) => return code,
-    };
+    let mut prefs = load_preferences(&o.prefs);
     let cache = match decode_pkgcache(&o.pkgcache, o.arch) {
         Ok(c) => c,
         Err(code) => return code,
     };
+    // DumpAvail() calls BuildPolicy() explicitly — it fails when
+    // policy construction queued an error (e.g. bad pin files).
+    if !apply_default_release(&mut prefs, &cache) || err::pending_error() {
+        return dispatch_exit(false);
+    }
     let n = cache.package_count as usize;
     let mut vflist: Vec<Option<(u32, u64)>> = vec![None; n];
     for pkg in cache.all_pkgs() {
@@ -3084,7 +3331,7 @@ fn cmd_dumpavail(args: &[String]) -> ExitCode {
     let mut entries: Vec<(u32, u64)> = vflist.into_iter().flatten().collect();
     entries.sort_unstable();
     let stdout = std::io::stdout();
-    let mut out = std::io::BufWriter::new(stdout.lock());
+    let mut out = SigpipeWriter::new(std::io::BufWriter::new(stdout.lock()));
     let mut i = 0usize;
     while i < entries.len() {
         let pf = entries[i].0;
@@ -3360,56 +3607,587 @@ fn cmd_showpkg(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `apt-cache showsrc <pkg> [<pkg>...]` — source records from `Sources`
-/// indexes in the lists dir. Matches `Package:` names and `Binary:`
-/// entries like apt's pkgSrcRecords::Find; `src:` prefix restricts to
-/// exact source-package names.
-fn cmd_showsrc(args: &[String]) -> ExitCode {
-    let mut lists_dir = std::env::var("SIGMAOS_APT_LISTS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(DEFAULT_LISTS));
-    let mut pos = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--lists" => match it.next() {
-                Some(d) => lists_dir = PathBuf::from(d),
-                None => return fail("--lists requires a directory"),
-            },
-            s if !s.starts_with('-') => pos.push(s.to_string()),
-            _ => {
-                eprintln!("apt-cache: unknown option: {a}");
-                return usage_code();
+// ---- CommandLine::Parse port ---------------------------------------
+//
+// Faithful port of apt's `CommandLine`/`ParseCommandLine` for
+// `apt-cache`: `GetCommand` picks the option set, `Parse` walks argv
+// filling `FileList` and applying `Conf->Set` effects (config-file
+// loads and sets replayed in argv order via `config::cli_*`), then the
+// first `FileList` entry selects the dispatch handler.
+
+/// `CommandLine::Args` flag kinds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OptKind {
+    /// flags == 0 → boolean (with optional `=yes/no/...` sense).
+    Bool,
+    /// `HasArg` — requires a value (`--opt=v`, `--opt v`, `-ov`, `-o v`).
+    HasArg,
+    /// `IntLevel` — optional integer value, else increment.
+    IntLevel,
+    /// `ConfigFile` (`HasArg`) — `-c`/`--config-file`.
+    ConfigFile,
+    /// `ArbItem` (`HasArg`) — `-o`/`--option` `name=value`.
+    ArbItem,
+}
+
+struct OptSpec {
+    short: Option<char>,
+    long: &'static str,
+    kind: OptKind,
+    /// Config key receiving `Conf->Set`; `""` for `-c`/`-o` which have
+    /// no `ConfName` upstream.
+    conf: &'static str,
+}
+
+const fn b(short: Option<char>, long: &'static str, conf: &'static str) -> OptSpec {
+    OptSpec {
+        short,
+        long,
+        kind: OptKind::Bool,
+        conf,
+    }
+}
+const fn h(short: Option<char>, long: &'static str, conf: &'static str) -> OptSpec {
+    OptSpec {
+        short,
+        long,
+        kind: OptKind::HasArg,
+        conf,
+    }
+}
+const fn il(short: Option<char>, long: &'static str, conf: &'static str) -> OptSpec {
+    OptSpec {
+        short,
+        long,
+        kind: OptKind::IntLevel,
+        conf,
+    }
+}
+
+/// `getCommandArgs(APT_CMD::APT_CACHE, Cmd)` — command-specific options
+/// first, then the shared apt-cache options, then the general ones.
+/// Upstream appends general options last so first match wins for the
+/// duplicated `q`/`t` short options. `help` and a missing command get
+/// general options only (no common block).
+fn command_specs(cmd: Option<&str>) -> Vec<OptSpec> {
+    let mut v: Vec<OptSpec> = Vec::new();
+    let c = cmd.unwrap_or("");
+    if !c.is_empty() && c != "help" {
+        match c {
+            // CmdMatches("depends", "rdepends")
+            "depends" | "rdepends" => {
+                v.push(b(Some('i'), "important", "APT::Cache::Important"));
+                v.push(b(None, "installed", "APT::Cache::Installed"));
+                v.push(b(None, "pre-depends", "APT::Cache::ShowPre-Depends"));
+                v.push(b(None, "depends", "APT::Cache::ShowDepends"));
+                v.push(b(None, "recommends", "APT::Cache::ShowRecommends"));
+                v.push(b(None, "suggests", "APT::Cache::ShowSuggests"));
+                v.push(b(None, "replaces", "APT::Cache::ShowReplaces"));
+                v.push(b(None, "breaks", "APT::Cache::ShowBreaks"));
+                v.push(b(None, "conflicts", "APT::Cache::ShowConflicts"));
+                v.push(b(None, "enhances", "APT::Cache::ShowEnhances"));
+                v.push(b(None, "recurse", "APT::Cache::RecurseDepends"));
+                v.push(b(None, "implicit", "APT::Cache::ShowImplicit"));
+            }
+            // CmdMatches("search")
+            "search" => {
+                v.push(b(Some('n'), "names-only", "APT::Cache::NamesOnly"));
+                v.push(b(Some('f'), "full", "APT::Cache::ShowFull"));
+            }
+            // CmdMatches("show") — "info" never reaches dispatch.
+            "show" => {
+                v.push(b(Some('a'), "all-versions", "APT::Cache::AllVersions"));
+            }
+            // CmdMatches("pkgnames")
+            "pkgnames" => {
+                v.push(b(None, "all-names", "APT::Cache::AllNames"));
+            }
+            // CmdMatches("unmet")
+            "unmet" => {
+                v.push(b(Some('i'), "important", "APT::Cache::Important"));
+            }
+            // CmdMatches("showsrc")
+            "showsrc" => {
+                v.push(b(None, "only-source", "APT::Cache::Only-Source"));
+            }
+            // gencaches/showpkg/stats/dump/dumpavail/showauto/
+            // policy/madison take no command-specific options.
+            _ => {}
+        }
+        // Shared apt-cache options (the upstream "FIXME" block).
+        v.push(b(Some('g'), "generate", "APT::Cache::Generate"));
+        v.push(h(Some('t'), "target-release", "APT::Default-Release"));
+        v.push(h(Some('t'), "default-release", "APT::Default-Release"));
+        v.push(h(Some('S'), "snapshot", "APT::Snapshot"));
+        v.push(h(Some('p'), "pkg-cache", "Dir::Cache::pkgcache"));
+        v.push(h(Some('s'), "src-cache", "Dir::Cache::srcpkgcache"));
+        v.push(h(None, "with-source", "APT::Sources::With::"));
+    }
+    // General options — present for every command, `help`, and no
+    // command at all.
+    v.push(b(Some('h'), "help", "help"));
+    v.push(b(Some('v'), "version", "version"));
+    v.push(b(None, "color", "APT::Color"));
+    v.push(il(Some('q'), "quiet", "quiet"));
+    v.push(b(None, "audit", "APT::Audit"));
+    v.push(il(Some('q'), "silent", "quiet"));
+    v.push(OptSpec {
+        short: Some('c'),
+        long: "config-file",
+        kind: OptKind::ConfigFile,
+        conf: "",
+    });
+    v.push(OptSpec {
+        short: Some('o'),
+        long: "option",
+        kind: OptKind::ArbItem,
+        conf: "",
+    });
+    v.push(h(None, "cli-version", "APT::Version"));
+    // SigmaOS extensions (not part of the upstream option set): kept
+    // as HasArg/Bool options so they flow through the same `Conf->Set`
+    // path and handlers read them from the config.
+    v.push(h(None, "lists", "SigmaOS::Lists"));
+    v.push(h(None, "pkgcache", "SigmaOS::Pkgcache"));
+    v.push(h(None, "arch", "SigmaOS::Arch"));
+    v.push(h(None, "apt-version", "SigmaOS::AptVersion"));
+    // Repeatable — the trailing `::` makes each Set append a list item.
+    v.push(h(None, "preferences", "SigmaOS::Preferences::"));
+    v.push(b(None, "no-preferences", "SigmaOS::NoPreferences"));
+    v.push(h(None, "sources", "SigmaOS::Sources"));
+    v
+}
+
+/// `CommandLine::GetCommand` — the first non-dash argv token matching
+/// a command name selects the option set; a `--` restricts matches to
+/// before it or the token immediately after.
+fn get_command(args: &[String]) -> Option<String> {
+    const COMMANDS: &[&str] = &[
+        "help",
+        "gencaches",
+        "showsrc",
+        "showpkg",
+        "stats",
+        "dump",
+        "dumpavail",
+        "unmet",
+        "search",
+        "depends",
+        "rdepends",
+        "dotty",
+        "xvcg",
+        "show",
+        "pkgnames",
+        "showauto",
+        "policy",
+        "madison",
+    ];
+    if let Some(d) = args.iter().position(|a| a == "--") {
+        for a in &args[..d] {
+            if COMMANDS.contains(&a.as_str()) {
+                return Some(a.clone());
+            }
+        }
+        return args
+            .get(d + 1)
+            .filter(|a| COMMANDS.contains(&a.as_str()))
+            .cloned();
+    }
+    args.iter()
+        .find(|a| !a.starts_with('-') && COMMANDS.contains(&a.as_str()))
+        .cloned()
+}
+
+/// `strtol`-full-string check used by `IntLevel` (leading whitespace
+/// and sign allowed, entire remainder must be digits).
+fn parse_int_level(s: &str) -> Option<i64> {
+    let t = s.trim_start();
+    let (neg, digits) = match t.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let v: i64 = digits.parse().ok()?;
+    Some(if neg { -v } else { v })
+}
+
+/// `StringToBool` — 1 for true-ish, 0 for false-ish, `None` otherwise.
+fn string_to_bool(s: &str) -> Option<i64> {
+    if let Some(v) = parse_int_level(s) {
+        if (0..=1).contains(&v) {
+            return Some(v);
+        }
+    }
+    let l = s.to_ascii_lowercase();
+    match l.as_str() {
+        "no" | "false" | "without" | "off" | "disable" => Some(0),
+        "yes" | "true" | "with" | "on" | "enable" => Some(1),
+        _ => None,
+    }
+}
+
+/// `CommandLine::Parse` — walks argv filling `FileList` (returned
+/// here) and applying `Conf->Set` effects via `config::cli_*`.
+/// Reports the exact upstream diagnostics on bad options.
+fn parse_command_line(args: &[String], specs: &[OptSpec]) -> Result<Vec<String>, ExitCode> {
+    let mut files = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let argv_i = args[i].as_str();
+        let tok = argv_i.as_bytes();
+        // Non-option (including the empty string) is a file upstream.
+        if tok.first() != Some(&b'-') {
+            files.push(argv_i.to_string());
+            i += 1;
+            continue;
+        }
+        let opt = &argv_i[1..];
+        // Double dash ends option processing; the rest are literal.
+        if opt == "-" {
+            i += 1;
+            break;
+        }
+        if !opt.starts_with('-') {
+            // Single-dash option cluster.
+            let cluster = opt.as_bytes();
+            let mut ci = 0usize;
+            while ci < cluster.len() {
+                let c = cluster[ci] as char;
+                let Some(spec) = specs.iter().find(|s| s.short == Some(c)) else {
+                    err::error(format!(
+                        "Command line option '{c}' [from {argv_i}] is not understood in combination with the other options."
+                    ));
+                    return Err(ExitCode::from(100));
+                };
+                let opt_slice = &opt[ci..];
+                match handle_opt(spec, opt_slice, argv_i, &mut i, args, false)? {
+                    HandleFlow::NextChar => ci += 1,
+                    HandleFlow::DoneToken => break,
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Long option: `--name`, `--name=value`, `--no-name`.
+        let name_src = &opt[1..];
+        let eq = name_src.find('=');
+        let name_end = eq.unwrap_or(name_src.len());
+        let name = &name_src[..name_end];
+        let mut spec = specs.iter().find(|s| s.long.eq_ignore_ascii_case(name));
+        let mut preceed = false;
+        if spec.is_none() {
+            // `--no-` fallback: first '-' inside the name part.
+            if let Some(dash) = name.find('-') {
+                let sub = &name[dash + 1..];
+                spec = specs.iter().find(|s| s.long.eq_ignore_ascii_case(sub));
+                if spec.is_none() && sub.len() != 1 {
+                    err::error(format!(
+                        "Command line option {argv_i} is not understood in combination with the other options"
+                    ));
+                    return Err(ExitCode::from(100));
+                }
+                if spec.is_none() {
+                    let c = sub.as_bytes()[0] as char;
+                    spec = specs.iter().find(|s| s.short == Some(c));
+                    if spec.is_none() {
+                        err::error(format!(
+                            "Command line option {argv_i} is not understood in combination with the other options"
+                        ));
+                        return Err(ExitCode::from(100));
+                    }
+                }
+                let s = spec.unwrap();
+                if s.kind != OptKind::Bool {
+                    err::error(format!("Command line option {argv_i} is not boolean"));
+                    return Err(ExitCode::from(100));
+                }
+                preceed = true;
+            } else {
+                err::error(format!(
+                    "Command line option {argv_i} is not understood in combination with the other options"
+                ));
+                return Err(ExitCode::from(100));
+            }
+        }
+        let spec = spec.unwrap();
+        // `OptEnd--`: HandleOpt sees the last name char (or the char
+        // before `=`), so Opt[1] is '=' or the string end.
+        let opt_slice = &name_src[name_end - 1..];
+        handle_opt(spec, opt_slice, argv_i, &mut i, args, preceed)?;
+        i += 1;
+    }
+    // Remaining argv after `--` are literal files.
+    if i < args.len() {
+        files.extend(args[i..].iter().cloned());
+    }
+    Ok(files)
+}
+
+enum HandleFlow {
+    /// Short cluster: advance to the next character.
+    NextChar,
+    /// Consumed through end of token (`Opt += strlen(Opt)` upstream).
+    DoneToken,
+}
+
+/// `CommandLine::HandleOpt` for one matched option. `opt` starts at
+/// the option character (short cluster) or the last name character
+/// (long option), mirroring upstream's pointer arithmetic.
+fn handle_opt(
+    spec: &OptSpec,
+    opt: &str,
+    argv_i: &str,
+    i: &mut usize,
+    args: &[String],
+    preceed: bool,
+) -> Result<HandleFlow, ExitCode> {
+    let ob = opt.as_bytes();
+    // Determine the tentative argument exactly like upstream.
+    let mut argument: Option<&str> = None;
+    let mut certain = false;
+    let mut inci = 0usize;
+    if ob.len() == 1 {
+        // Opt[1] == 0 — value may be the next argv when it isn't an option.
+        if *i + 1 < args.len() && !args[*i + 1].starts_with('-') {
+            argument = Some(args[*i + 1].as_str());
+        }
+        inci = 1;
+    } else if ob[1] == b'=' {
+        certain = true;
+        argument = Some(&opt[2..]);
+    } else {
+        argument = Some(&opt[1..]);
+    }
+    // The argv token upstream would report after `I += IncI`.
+    let cur_argv = if inci == 1 {
+        args.get(*i + 1).map(String::as_str).unwrap_or(argv_i)
+    } else {
+        argv_i
+    };
+
+    match spec.kind {
+        OptKind::HasArg | OptKind::ConfigFile | OptKind::ArbItem => {
+            let Some(arg) = argument else {
+                err::error(format!("Option {argv_i} requires an argument."));
+                return Err(ExitCode::from(100));
+            };
+            *i += inci;
+            match spec.kind {
+                OptKind::ConfigFile => {
+                    // `ReadConfigFile` — unreadable file is a warning
+                    // and fails the parse.
+                    if std::fs::File::open(arg).is_err() {
+                        let e = std::fs::File::open(arg).unwrap_err();
+                        let errno = e.raw_os_error().unwrap_or(0);
+                        let msg = e.to_string();
+                        let strerror = msg
+                            .rsplit_once(" (os error ")
+                            .map(|(s, _)| s.to_string())
+                            .unwrap_or(msg);
+                        err::warning(format!("Unable to read {arg} - open ({errno}: {strerror})"));
+                        return Err(ExitCode::from(100));
+                    }
+                    config::cli_config_file(arg);
+                }
+                OptKind::ArbItem => {
+                    let Some((name, val)) = arg.split_once('=') else {
+                        err::error(format!(
+                            "Option {cur_argv}: Configuration item specification must have an =<val>."
+                        ));
+                        return Err(ExitCode::from(100));
+                    };
+                    config::cli_override(name, val);
+                }
+                _ => config::cli_override(spec.conf, arg),
+            }
+            Ok(HandleFlow::DoneToken)
+        }
+        OptKind::IntLevel => {
+            if let Some(arg) = argument {
+                if let Some(v) = parse_int_level(arg) {
+                    *i += inci;
+                    // `unsigned long Value = strtol(...)` — negatives
+                    // wrap like the C++ conversion.
+                    config::cli_override(spec.conf, &(v as u64).to_string());
+                    return Ok(HandleFlow::DoneToken);
+                }
+                if certain {
+                    err::error(format!(
+                        "Option {argv_i} requires an integer argument, not '{arg}'"
+                    ));
+                    return Err(ExitCode::from(100));
+                }
+                // Not a number and not `=arg`: falls through to
+                // increment without consuming the next argv.
+            }
+            let cur = config::system_config().find_i(spec.conf, 0) + 1;
+            config::cli_override(spec.conf, &cur.to_string());
+            Ok(HandleFlow::NextChar)
+        }
+        OptKind::Bool => {
+            // Boolean sense loop: explicit `=sense`, attached sense,
+            // space-separated sense, then `--no-` prefix extraction.
+            let mut sense: Option<i64> = None;
+            let mut arg = argument;
+            let mut consumed = false;
+            loop {
+                if let Some(a) = arg {
+                    if let Some(s) = string_to_bool(a) {
+                        sense = Some(s);
+                        // `Argument != Buffer` — a real argv argument
+                        // is eaten (`Opt += strlen`, `I += IncI`).
+                        consumed = true;
+                        *i += inci;
+                        break;
+                    }
+                    if certain {
+                        err::error(format!("Sense {a} is not understood, try true or false."));
+                        return Err(ExitCode::from(100));
+                    }
+                    arg = None;
+                    continue;
+                }
+                if !preceed {
+                    break;
+                }
+                // `--no-x`: extract the text between the dashes and the
+                // next '-' as the sense ("no"/"yes"/...).
+                if argv_i.len() >= 300 {
+                    err::error(format!("Option '{argv_i}' is too long"));
+                    return Err(ExitCode::from(100));
+                }
+                let j = argv_i.trim_start_matches('-');
+                let Some(d) = j.find('-') else { break };
+                let prefix = &j[..d];
+                match string_to_bool(prefix) {
+                    Some(s) => {
+                        sense = Some(s);
+                        break;
+                    }
+                    None => {
+                        err::error(format!(
+                            "Sense {prefix} is not understood, try true or false."
+                        ));
+                        return Err(ExitCode::from(100));
+                    }
+                }
+            }
+            let value = sense.unwrap_or(1).to_string();
+            config::cli_override(spec.conf, &value);
+            if consumed {
+                Ok(HandleFlow::DoneToken)
+            } else {
+                Ok(HandleFlow::NextChar)
             }
         }
     }
-    if pos.is_empty() {
-        return usage_code();
+}
+
+/// `apt-cache showsrc <pkg> [<pkg>...]` — `ShowSrcPackage` port.
+///
+/// Reads the source list (`sources.list`/`sourceparts`/`APT::Sources::With`
+/// via the config system, so `-o` overrides apply) and scans every
+/// `Sources` index file live through `pkgSrcRecords` semantics — no
+/// pkgcache involved, matching upstream.
+fn cmd_showsrc(args: &[String]) -> ExitCode {
+    use sigmaos_apt_cache::err::{self, MsgType};
+    use sigmaos_apt_cache::srcrecords::SrcRecords;
+    use std::io::Write as _;
+
+    // `args` is `CmdL.FileList + 1` — options were consumed by
+    // `parse_command_line` in `main`.
+    let cfg = config::system_config();
+    let mut returned = true;
+
+    // pkgCacheFile::GetSourceList → BuildSourceList (skipped when the
+    // command line already failed, like upstream's early exit(100)).
+    let mut list = sigmaos_apt_cache::gensrc::SourceList::new();
+    if returned && !list.read_main_list(&cfg) {
+        err::error("The list of sources could not be read.".to_string());
+        returned = false;
     }
-    let records = match sigmaos_apt_cache::srcrecords::load_dir(&lists_dir) {
-        Ok(r) => r,
-        Err(e) => return fail(format!("cannot load {}: {e}", lists_dir.display())),
+
+    // pkgSrcRecords SrcRecs(*List) — ctor queues open-time errors.
+    let mut recs = if returned {
+        match SrcRecords::build(&list, &cfg) {
+            Some(r) => Some(r),
+            None => {
+                returned = false;
+                None
+            }
+        }
+    } else {
+        None
     };
-    for arg in &pos {
-        let (src_only, name) = match arg.strip_prefix("src:") {
-            Some(n) => (true, n),
-            None => (false, arg.as_str()),
-        };
-        let hits = sigmaos_apt_cache::srcrecords::find(&records, name, src_only);
-        if hits.is_empty() {
-            // apt reports this as a W: warning, not a hard error.
-            eprintln!("W: Unable to locate package {arg}");
-            continue;
+
+    // `if (_error->PendingError()) return false;` — checked before the
+    // deferred (read-time) errors are queued, like upstream where they
+    // only surface during iteration.
+    if returned && err::pending_error() {
+        returned = false;
+    }
+
+    let mut found = false;
+    if let Some(recs) = recs.as_mut() {
+        let only_source_cfg = cfg.find_b("APT::Cache::Only-Source", false);
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = SigpipeWriter::new(std::io::stdout().lock());
+        for arg in args {
+            // CommandLine already rejected unknown options; remaining
+            // args are package names.
+            let mut only_source = only_source_cfg;
+            let mut name = arg.as_str();
+            if let Some(n) = name.strip_prefix("src:") {
+                only_source = true;
+                name = n;
+            }
+            recs.restart();
+            let mut found_this = false;
+            while let Some(pi) = recs.find(name, false) {
+                // SrcRecs.Find() matches binary names too; with
+                // only_source the record is skipped unless its
+                // Package() equals the query.
+                if only_source && recs.package(pi) != name {
+                    continue;
+                }
+                let record = recs.as_str(pi);
+                let sha1str = sigmaos_apt_cache::srcrecords::sha1_hex(record);
+                if seen.contains(&sha1str) {
+                    continue;
+                }
+                sigmaos_apt_cache::srcrecords::write_record(&mut out, record);
+                found = true;
+                found_this = true;
+                seen.insert(sha1str);
+            }
+            if !found_this {
+                // apt reports this as a W: warning, not a hard error.
+                err::warning(format!("Unable to locate package {arg}"));
+            }
         }
-        for rec in hits {
-            println!(
-                "{}
-",
-                rec.stanza
-            );
+        let _ = out.flush();
+        if !found {
+            err::notice("No packages found".to_string());
         }
     }
-    ExitCode::SUCCESS
+
+    // DispatchCommandLine tail: dump queued messages (threshold depends
+    // on quiet/APT::Audit), exit 100 on failure or pending error.
+    let errors = err::pending_error();
+    if cfg.find_b("APT::Audit", false) {
+        err::dump_errors(MsgType::Audit);
+    } else if cfg.find_i("quiet", 0) > 0 {
+        err::dump_errors(MsgType::Warning);
+    } else {
+        err::dump_errors(MsgType::Notice);
+    }
+    if !returned || errors {
+        ExitCode::from(100)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 // ---- depends / rdepends — ShowDepends port --------------------------
@@ -4453,18 +5231,24 @@ fn cmd_search(args: &[String]) -> ExitCode {
         Ok(v) => v,
         Err(code) => return code,
     };
-    if o.pos.is_empty() {
-        eprintln!("E: You must give at least one search pattern");
-        return ExitCode::from(100);
-    }
-    let prefs = match load_preferences(&o.prefs) {
-        Ok(p) => p,
-        Err(code) => return code,
-    };
+    let mut prefs = load_preferences(&o.prefs);
     let cache = match decode_pkgcache(&o.pkgcache, o.arch) {
         Ok(c) => c,
         Err(code) => return code,
     };
+    // Search() builds the policy (GetPolicy) before the pattern
+    // check; after compiling the patterns it bails on any pending
+    // error — bad pin files included — printing nothing.
+    if !apply_default_release(&mut prefs, &cache) {
+        return dispatch_exit(false);
+    }
+    if o.pos.is_empty() {
+        err::error("You must give at least one search pattern".to_string());
+        return dispatch_exit(false);
+    }
+    if err::pending_error() {
+        return dispatch_exit(false);
+    }
     let cfg = config::system_config();
     let num_patterns = o.pos.len();
     let patterns: Vec<sigmaos_apt_cache::ere::Ere> = o
@@ -4658,14 +5442,16 @@ fn cmd_dep_query(args: &[String], reverse: bool) -> ExitCode {
         Ok(v) => v,
         Err(code) => return code,
     };
-    let prefs = match load_preferences(&o.prefs) {
-        Ok(p) => p,
-        Err(code) => return code,
-    };
+    let mut prefs = load_preferences(&o.prefs);
     let cache = match decode_pkgcache(&o.pkgcache, o.arch) {
         Ok(c) => c,
         Err(code) => return code,
     };
+    // ShowDepends always builds the depcache (→ policy) up front;
+    // BuildDepCache fails when policy construction queued an error.
+    if !apply_default_release(&mut prefs, &cache) || err::pending_error() {
+        return dispatch_exit(false);
+    }
     let cfg = config::system_config();
     let mut resolver = DepResolver::new(&cache, &cfg, &prefs);
     let mut query = DepQuery::default();
@@ -4813,161 +5599,19 @@ fn cmd_dep_query(args: &[String], reverse: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Strip `-o`/`--option` arguments and record them as config
-/// overrides (`CommandLine::ArbItem` → `Conf->Set`). Returns the
-/// remaining args, or an exit code on malformed input.
-fn extract_cli_options(args: &[String]) -> Result<Vec<String>, ExitCode> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = args[i].as_str();
-        let (typed, value) = if a == "-o" || a == "--option" {
-            i += 1;
-            if i >= args.len() {
-                eprintln!("E: Option {a} requires an argument.");
-                return Err(ExitCode::from(100));
-            }
-            // Upstream reports argv[I] after consuming the value, so
-            // the error names the value argument itself.
-            (args[i].as_str(), args[i].as_str())
-        } else if let Some(v) = a.strip_prefix("--option=") {
-            (a, v)
-        } else if a.starts_with("-o") && !a.starts_with("--") && a.len() > 2 {
-            (a, &a[2..])
-        } else {
-            out.push(args[i].clone());
-            i += 1;
-            continue;
-        };
-        match value.split_once('=') {
-            Some((name, val)) => config::cli_override(name, val),
-            None => {
-                eprintln!(
-                    "E: Option {typed}: Configuration item specification must have an =<val>."
-                );
-                return Err(ExitCode::from(100));
-            }
-        }
-        i += 1;
-    }
-    Ok(out)
-}
-
-fn main() -> ExitCode {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
-    let args = match extract_cli_options(&raw) {
+/// Lists-mode `search`/`show`/`stats` over the raw Packages indexes —
+/// the SigmaOS `--lists` extension path (upstream always uses
+/// pkgcache.bin). `files` is `CmdL.FileList + 1`.
+fn cmd_lists_mode(cmd: &str, files: &[String]) -> ExitCode {
+    let (cache, rest) = match load_cache(files) {
         Ok(v) => v,
         Err(code) => return code,
     };
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        help();
-    }
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("sigmaos-apt-cache {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
-    }
-    if args.iter().any(|a| a == "showsrc") {
-        let rest: Vec<String> = args
-            .iter()
-            .filter(|a| a.as_str() != "showsrc")
-            .cloned()
-            .collect();
-        return cmd_showsrc(&rest);
-    }
-    // pkgcache-native commands decode pkgcache.bin directly — no lists dir.
-    if let Some(pos) = args.iter().position(|a| a == "pkgcache") {
-        let rest: Vec<String> = args[..pos]
-            .iter()
-            .chain(args[pos + 1..].iter())
-            .cloned()
-            .collect();
-        // Reject a stray --lists flag for this subcommand.
-        if args[..pos].iter().any(|a| a == "--lists") {
-            eprintln!("apt-cache: --lists does not apply to pkgcache");
-            return usage_code();
-        }
-        return cmd_pkgcache(&rest);
-    }
-    if let Some(cpos) = args.iter().position(|a| {
-        matches!(
-            a.as_str(),
-            "depends"
-                | "rdepends"
-                | "madison"
-                | "policy"
-                | "showpkg"
-                | "unmet"
-                | "pkgnames"
-                | "showauto"
-                | "dump"
-                | "dotty"
-                | "xvcg"
-                | "dumpavail"
-                | "show"
-                | "gencaches"
-        )
-    }) {
-        let cmd = args[cpos].clone();
-        // `--lists` keeps its own `show` (record dump) — pkgcache
-        // `show` is the default like real apt.
-        if cmd == "show" && args.iter().any(|a| a == "--lists") {
-            // fall through to the lists-mode loader below
-        } else {
-            let mut rest = args.clone();
-            rest.remove(cpos);
-            return match cmd.as_str() {
-                "rdepends" => cmd_dep_query(&rest, true),
-                "madison" => cmd_madison(&rest),
-                "policy" => cmd_policy(&rest),
-                "showpkg" => cmd_showpkg(&rest),
-                "unmet" => cmd_unmet(&rest),
-                "pkgnames" => cmd_pkgnames(&rest),
-                "showauto" => cmd_showauto(&rest),
-                "dump" => cmd_dump(&rest),
-                "dotty" => cmd_dotty(&rest),
-                "xvcg" => cmd_xvcg(&rest),
-                "dumpavail" => cmd_dumpavail(&rest),
-                "show" => cmd_show(&rest),
-                "gencaches" => cmd_gencaches(),
-                _ => cmd_dep_query(&rest, false),
-            };
-        }
-    }
-    // `apt-cache stats`/`search` read pkgcache.bin (like real apt); the
-    // lists-mode record count remains available via `--lists DIR`.
-    if !args.iter().any(|a| a == "--lists") {
-        let pos_stats = args.iter().position(|a| a == "stats");
-        let pos_search = args.iter().position(|a| a == "search");
-        let cmd_pos = match (pos_stats, pos_search) {
-            (Some(s), Some(r)) => Some(s.min(r)),
-            (Some(s), None) => Some(s),
-            (None, Some(r)) => Some(r),
-            (None, None) => None,
-        };
-        if let Some(p) = cmd_pos {
-            let cmd = args[p].as_str();
-            let mut rest = args.clone();
-            rest.remove(p);
-            return if cmd == "stats" {
-                cmd_stats(&rest)
-            } else {
-                cmd_search(&rest)
-            };
-        }
-    }
-    let (cache, rest) = match load_cache(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some(v) => v,
-        None => usage(),
-    };
-    match cmd.as_str() {
+    match cmd {
         "search" => {
             let query = match rest.first() {
-                Some(q) if !q.starts_with('-') => q,
-                _ => usage(),
+                Some(q) => q,
+                None => return usage_code(),
             };
             for rec in cache.search(query) {
                 println!("{} - {}", rec.name, rec.description);
@@ -4976,8 +5620,8 @@ fn main() -> ExitCode {
         }
         "show" => {
             let name = match rest.first() {
-                Some(n) if !n.starts_with('-') => n,
-                _ => usage(),
+                Some(n) => n,
+                None => return usage_code(),
             };
             let records = cache.records(name);
             if records.is_empty() {
@@ -4992,7 +5636,144 @@ fn main() -> ExitCode {
             println!("{} package records", cache.len());
             ExitCode::SUCCESS
         }
-        _ => usage(),
+        _ => usage_code(),
+    }
+}
+
+/// `DispatchCommandLine` tail — dump queued messages at the
+/// audit/quiet/notice threshold, derive the exit code.
+fn dispatch_exit(returned: bool) -> ExitCode {
+    let cfg = config::system_config();
+    let errors = err::pending_error();
+    if cfg.find_b("APT::Audit", false) {
+        err::dump_errors(err::MsgType::Audit);
+    } else if cfg.find_i("quiet", 0) > 0 {
+        err::dump_errors(err::MsgType::Warning);
+    } else {
+        err::dump_errors(err::MsgType::Notice);
+    }
+    if !returned || errors {
+        ExitCode::from(100)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn main() -> ExitCode {
+    install_sigpipe_hook();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // `ParseCommandLine`: `GetCommand` selects the option set, then
+    // `CommandLine::Parse` walks argv into `FileList` while applying
+    // `Conf->Set` effects (`-o`, `-c`, command options) in order.
+    let cmd_called = get_command(&args);
+    let specs = command_specs(cmd_called.as_deref());
+    let files = match parse_command_line(&args, &specs) {
+        Ok(f) => f,
+        Err(code) => {
+            // Parse failure: `version` still prints its line, queued
+            // messages dump at the default WARNING threshold.
+            if config::system_config().find_b("version", false) {
+                println!("apt 3.2.2 (amd64)");
+            }
+            err::dump_errors(err::MsgType::Warning);
+            return code;
+        }
+    };
+
+    // help/version/FileList[0]=="help" → ShowCommonHelp, exit 0.
+    // (`version` short-circuits inside ShowCommonHelp to one line.)
+    let cfg = config::system_config();
+    if cfg.find_b("version", false) {
+        println!("apt 3.2.2 (amd64)");
+        return ExitCode::SUCCESS;
+    }
+    if cfg.find_b("help", false) || files.first().map(String::as_str) == Some("help") {
+        print!("{APT_CACHE_HELP}");
+        return ExitCode::SUCCESS;
+    }
+    // `CmdL.FileSize() == 0` → ShowCommonHelp, exit 1.
+    if files.is_empty() {
+        print!("{APT_CACHE_HELP}");
+        return ExitCode::from(1);
+    }
+
+    // InitOutput — non-tty stdout implies quiet=1 unless explicitly
+    // configured (affects DumpErrors' threshold for every command).
+    if !std::io::stdout().is_terminal() && !cfg.exists("quiet") {
+        config::cli_override("quiet", "1");
+    }
+
+    // DispatchArg on FileList[0]; handlers see FileList + 1.
+    let (cmd, rest) = files.split_first().unwrap();
+    let lists_mode = cfg.exists("SigmaOS::Lists");
+    let code = match cmd.as_str() {
+        "gencaches" => cmd_gencaches(),
+        "showsrc" => cmd_showsrc(rest),
+        "showpkg" => cmd_showpkg(rest),
+        "stats" => {
+            if lists_mode {
+                cmd_lists_mode("stats", rest)
+            } else {
+                cmd_stats(rest)
+            }
+        }
+        "dump" => cmd_dump(rest),
+        "dumpavail" => cmd_dumpavail(rest),
+        "unmet" => cmd_unmet(rest),
+        "search" => {
+            if lists_mode {
+                cmd_lists_mode("search", rest)
+            } else {
+                cmd_search(rest)
+            }
+        }
+        "depends" => cmd_dep_query(rest, false),
+        "rdepends" => cmd_dep_query(rest, true),
+        "dotty" => cmd_dotty(rest),
+        "xvcg" => cmd_xvcg(rest),
+        "show" => {
+            if lists_mode {
+                cmd_lists_mode("show", rest)
+            } else {
+                cmd_show(rest)
+            }
+        }
+        "pkgnames" => cmd_pkgnames(rest),
+        "showauto" => cmd_showauto(rest),
+        "policy" => cmd_policy(rest),
+        "madison" => cmd_madison(rest),
+        // SigmaOS extension (not an upstream apt-cache command).
+        "pkgcache" => {
+            if cfg.exists("SigmaOS::Lists") {
+                eprintln!("apt-cache: --lists does not apply to pkgcache");
+                return usage_code();
+            }
+            cmd_pkgcache(rest)
+        }
+        _ => {
+            err::error(format!("Invalid operation {cmd}"));
+            dispatch_exit(false)
+        }
+    };
+
+    // DispatchCommandLine tail — every command dumps queued messages
+    // at the audit/quiet/notice threshold; a pending ERROR turns a
+    // successful run into exit 100. (Handlers that already ran
+    // dispatch_exit drained the queue, making this a no-op for them.)
+    let errors = err::pending_error();
+    let tail_cfg = config::system_config();
+    if tail_cfg.find_b("APT::Audit", false) {
+        err::dump_errors(err::MsgType::Audit);
+    } else if tail_cfg.find_i("quiet", 0) > 0 {
+        err::dump_errors(err::MsgType::Warning);
+    } else {
+        err::dump_errors(err::MsgType::Notice);
+    }
+    if code == ExitCode::SUCCESS && errors {
+        ExitCode::from(100)
+    } else {
+        code
     }
 }
 
