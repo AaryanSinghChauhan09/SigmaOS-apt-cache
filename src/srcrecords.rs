@@ -41,16 +41,20 @@ pub struct SrcParser {
     /// Read-side error text, queued when the scan first runs dry —
     /// upstream surfaces it inside `pkgTagFile::Fill` at that moment.
     deferred: Option<String>,
+    /// `Parser::Index().Describe()` — the owning index file's
+    /// description (`Target.Description` for target files).
+    describe: String,
 }
 
 impl SrcParser {
-    fn new(data: Vec<u8>, deferred: Option<String>) -> Self {
+    fn new(data: Vec<u8>, deferred: Option<String>, describe: String) -> Self {
         Self {
             tags: TagFile::new(data),
             sect: None,
             offset: 0,
             failed: false,
             deferred,
+            describe,
         }
     }
 
@@ -131,6 +135,19 @@ impl SrcParser {
             .collect()
     }
 
+    /// `Parser::Version()` — the stanza's `Version` field.
+    fn version(&self) -> &str {
+        self.sect
+            .as_ref()
+            .and_then(|s| s.find("Version"))
+            .unwrap_or("")
+    }
+
+    /// `Parser::Index().Describe()`.
+    fn describe(&self) -> &str {
+        &self.describe
+    }
+
     /// `AsStr()` — the raw stanza bytes through the trimmed newline.
     fn as_str(&self) -> &[u8] {
         self.sect.as_ref().map(|s| s.raw()).unwrap_or(&[])
@@ -157,7 +174,23 @@ impl SrcRecords {
     /// ctor-time error is pending (open/first-fill failures or no
     /// source indexes at all).
     pub fn build(list: &SourceList, cfg: &Config) -> Option<Self> {
+        Self::build_impl(list, cfg, false)
+    }
+
+    /// Lenient ctor for `apt-cache madison`: upstream's
+    /// `pkgSrcRecords` ctor `return`s early on the first index error,
+    /// keeping the parsers gathered so far, and the caller discards the
+    /// pending error — so partial results are still scanned.
+    pub fn build_lenient(list: &SourceList, cfg: &Config) -> Self {
+        Self::build_impl(list, cfg, true).unwrap_or(Self {
+            parsers: Vec::new(),
+            current: 0,
+        })
+    }
+
+    fn build_impl(list: &SourceList, cfg: &Config, lenient: bool) -> Option<Self> {
         let mut parsers = Vec::new();
+        let mut aborted = false;
         for ri in &list.items {
             for idx in ri.get_index_files(cfg) {
                 if idx.kind() != IndexKind::Sources {
@@ -171,24 +204,42 @@ impl SrcRecords {
                 err::push_to_stack();
                 match open_index(&name, cfg) {
                     Some(opened) => {
-                        parsers.push(SrcParser::new(opened.data, opened.deferred));
+                        parsers.push(SrcParser::new(
+                            opened.data,
+                            opened.deferred,
+                            idx.progress_description(cfg),
+                        ));
                     }
                     None => {
                         // Fatal open/read error already queued.
                         err::merge_with_stack();
+                        if lenient {
+                            aborted = true;
+                            break;
+                        }
                         return None;
                     }
                 }
                 let new_error = err::pending_error();
                 err::merge_with_stack();
                 if new_error {
+                    if lenient {
+                        aborted = true;
+                        break;
+                    }
                     return None;
                 }
             }
+            if aborted {
+                break;
+            }
         }
-        if parsers.is_empty() {
+        // Upstream's early `return` skips the empty-files check.
+        if !aborted && parsers.is_empty() {
             err::error("You must put some 'deb-src' URIs in your sources.list".to_string());
-            return None;
+            if !lenient {
+                return None;
+            }
         }
         // The ctor ends with `Restart()` — a no-op for fresh parsers
         // (`Offset() == 0` for all of them).
@@ -242,6 +293,16 @@ impl SrcRecords {
     /// `Parser::Package()` of parser `i`.
     pub fn package(&self, i: usize) -> &str {
         self.parsers[i].package()
+    }
+
+    /// `Parser::Version()` of parser `i`.
+    pub fn version(&self, i: usize) -> &str {
+        self.parsers[i].version()
+    }
+
+    /// `Parser::Index().Describe()` of parser `i`.
+    pub fn describe(&self, i: usize) -> &str {
+        self.parsers[i].describe()
     }
 
     /// `Parser::AsStr()` of parser `i`.
@@ -554,7 +615,7 @@ Binary: coreutils\n\
 Directory: pool/main/c/coreutils\n\n";
 
     fn parser_for(text: &str) -> SrcParser {
-        SrcParser::new(text.as_bytes().to_vec(), None)
+        SrcParser::new(text.as_bytes().to_vec(), None, String::new())
     }
 
     #[test]
@@ -604,6 +665,7 @@ Directory: pool/main/c/coreutils\n\n";
         let mut p = SrcParser::new(
             STANZA.as_bytes().to_vec(),
             Some("gzread: Read error (1: test)".to_string()),
+            String::new(),
         );
         // Act + Assert: both records still parse.
         assert!(p.step());
@@ -642,7 +704,7 @@ Directory: pool/main/c/coreutils\n\n";
         // stepped to — a lone record sits at offset 0, so `Restart`
         // skips it and the cursor is never rewound.
         let one = "Package: solo\nVersion: 1\n\n";
-        let mut p = SrcParser::new(one.as_bytes().to_vec(), None);
+        let mut p = SrcParser::new(one.as_bytes().to_vec(), None, String::new());
         assert!(p.step());
         assert_eq!(p.offset(), 0);
         // Act + Assert: pkgSrcRecords::Restart skips Offset()==0

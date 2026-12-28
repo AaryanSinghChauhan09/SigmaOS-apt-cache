@@ -555,56 +555,130 @@ fn load_origin_map(sources_dir: Option<&PathBuf>) -> std::collections::HashMap<S
     sources::origin_map(&entries, &archs)
 }
 
-/// `apt-cache madison <pkg>` — version table with index origins.
+/// `apt-cache madison [pkg...]` — port of `Madison` in
+/// cmdline/apt-cache.cc: per argument, `PackageList::FromString`
+/// (the PACKAGENAME stage only — `name[:arch]`, no version/glob
+/// selectors), then every version × VerFile matched against the
+/// source list's index files (`FindInCache` filename + stat check),
+/// then a `pkgSrcRecords` pass printing source records. Selector
+/// errors stay on a per-argument stack, reverted when a source record
+/// matched and merged otherwise.
 fn cmd_madison(args: &[String]) -> ExitCode {
     let o = match parse_pkgcache_opts(args) {
         Ok(v) => v,
         Err(code) => return code,
     };
-    let (path, arch, pos, sources_dir) = (o.pkgcache, o.arch, o.pos, o.sources_dir);
-    let name = match pos.first() {
-        Some(n) => n.clone(),
-        None => return usage_code(),
-    };
+    let (path, arch, pos) = (o.pkgcache, o.arch, o.pos);
+    let mut cfg = config::system_config();
+    // `--sources DIR` test override points the source list at a
+    // scratch etc/apt directory.
+    if let Some(sd) = o.sources_dir.as_ref() {
+        let sd = sd.to_string_lossy().into_owned();
+        cfg.set("Dir::Etc::sourcelist", &format!("{sd}/sources.list"));
+        cfg.set("Dir::Etc::sourceparts", &format!("{sd}/sources.list.d"));
+    }
     let cache = match decode_pkgcache(&path, arch) {
         Ok(c) => c,
         Err(code) => return code,
     };
-    let origins = load_origin_map(sources_dir.as_ref());
-    let grp = cache.find_grp(&name);
-    if grp == 0 {
-        return fail(format!("package not found: {name}"));
+
+    // pkgCacheFile::GetSourceList — a null list aborts the command.
+    let mut list = sigmaos_apt_cache::gensrc::SourceList::new();
+    if !list.read_main_list(&cfg) {
+        err::error("The list of sources could not be read.".to_string());
+        return dispatch_exit(false);
     }
-    // apt's PackageList::FromString resolves to the preferred
-    // (native-arch) package; only real index files print — the
-    // dpkg-status VerFile is skipped because it is not a SrcList index.
-    let pkg = cache.grp_find_preferred_pkg(grp, true, &[], &[]);
-    if pkg == 0 {
-        return fail(format!("package not found: {name}"));
+
+    // pkgSrcRecords SrcRecs(*SrcList); ctor-time errors are discarded.
+    let mut recs = sigmaos_apt_cache::srcrecords::SrcRecords::build_lenient(&list, &cfg);
+    if err::pending_error() {
+        err::discard();
     }
-    let mut any = false;
-    for ver in cache.pkg_versions(pkg) {
-        let vstr = cache.ver_str(ver).unwrap_or("");
-        if vstr.is_empty() {
-            continue;
+
+    // SrcList index files: (IndexFileName, Describe(true)) pairs —
+    // `FindInCache` matches a VerFile's pkgfile by name plus a live
+    // size/mtime check against the pkgcache record.
+    let mut src_indexes: Vec<(String, String)> = Vec::new();
+    for ri in &list.items {
+        for idx in ri.get_index_files(&cfg) {
+            src_indexes.push((idx.index_file_name(&cfg), idx.progress_description(&cfg)));
         }
-        for (pf, _off) in cache.ver_files(ver) {
-            if cache.pf_release(pf) == 0 {
-                continue;
+    }
+
+    for arg in &pos {
+        err::push_to_stack();
+        let pkgs = pkgs_from_pkgname(&cache, &cfg, arg);
+        if pkgs.is_empty() {
+            // CacheSetHelper::canNotFindPkgName — NOTICE level.
+            err::notice(format!("Unable to locate package {arg}"));
+        }
+        for pkg in pkgs {
+            // PkgIterator::FullName(true) — ":arch" unless all/any/native.
+            let name = cache.pkg_name(pkg).unwrap_or("");
+            let parch = cache.pkg_arch(pkg).unwrap_or("");
+            let fullname = if parch != "all" && parch != "any" && parch != cache.native_arch() {
+                format!("{name}:{parch}")
+            } else {
+                name.to_string()
+            };
+            for ver in cache.pkg_versions(pkg) {
+                let vstr = cache.ver_str(ver).unwrap_or("");
+                if vstr.is_empty() {
+                    continue;
+                }
+                for (pf, _off) in cache.ver_files(ver) {
+                    for (iname, idesc) in &src_indexes {
+                        if !madison_index_matches(&cache, pf, iname) {
+                            continue;
+                        }
+                        println!("{:>10} | {:>10} | {}", fullname, vstr, idesc);
+                    }
+                }
             }
-            any = true;
+        }
+
+        recs.restart();
+        let mut found_something = false;
+        while let Some(pi) = recs.find(arg, false) {
+            found_something = true;
             println!(
                 "{:>10} | {:>10} | {}",
-                name,
-                vstr,
-                version_origin(&cache, pf, &origins)
+                recs.package(pi),
+                recs.version(pi),
+                recs.describe(pi)
             );
         }
+        if found_something {
+            err::revert_to_stack();
+        } else {
+            err::merge_with_stack();
+        }
     }
-    if !any {
-        return fail(format!("package not found: {name}"));
+    dispatch_exit(true)
+}
+
+/// `pkgDebianIndexFile::FindInCache` — the index's `IndexFileName()`
+/// must equal the pkgcache file name and the live file's size/mtime
+/// must still match the pkgcache record.
+fn madison_index_matches(cache: &sigmaos_apt_cache::cache::Cache, pf: u32, iname: &str) -> bool {
+    let Some(fname) = cache.pf_file_name(pf) else {
+        return false;
+    };
+    if fname != iname {
+        return false;
     }
-    ExitCode::SUCCESS
+    let Ok(md) = std::fs::metadata(fname) else {
+        return false;
+    };
+    if md.len() != cache.pf_size(pf) {
+        return false;
+    }
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64);
+    mtime == Some(cache.pf_mtime(pf))
 }
 
 /// `apt-cache policy <pkg>` — installed/candidate + version table with
@@ -4701,7 +4775,9 @@ impl<'a> DepResolver<'a> {
             return None;
         }
         let re = format!("^Task:.*[, ]{pattern}([, ]|$)");
-        let ere = match sigmaos_apt_cache::ere::Ere::compile(&re) {
+        // Upstream regcomp(REG_EXTENDED|REG_NOSUB|REG_NEWLINE) —
+        // case-sensitive.
+        let ere = match sigmaos_apt_cache::ere::Ere::compile(&re, false) {
             Ok(e) => e,
             Err(_) => {
                 err::error("Failed to compile task regexp".to_string());
@@ -4789,7 +4865,7 @@ impl<'a> DepResolver<'a> {
         // and the matcher never matches (upstream pattern=NULL), but
         // the stage still runs and reports canNotFindRegEx.
         let ere = if is_regex {
-            match sigmaos_apt_cache::ere::Ere::compile(&pat) {
+            match sigmaos_apt_cache::ere::Ere::compile(&pat, true) {
                 Ok(e) => Some(e),
                 Err(msg) => {
                     err::error(format!("Regex compilation error - {msg}"));
@@ -5012,7 +5088,7 @@ impl<'a> DepResolver<'a> {
             return false;
         };
         if pattern.len() >= 2 && pattern.starts_with('/') && pattern.ends_with('/') {
-            return sigmaos_apt_cache::ere::is_match(
+            return sigmaos_apt_cache::ere::expression_match(
                 &pattern[1..pattern.len() - 1],
                 text,
                 sigmaos_apt_cache::ere::EreOpts {
@@ -5567,7 +5643,7 @@ fn volatile_packages_from_string_stage(
             // The real-package stage already queued any regcomp
             // error; a failed compile yields no volatile matches.
             let ere = if is_regex {
-                sigmaos_apt_cache::ere::Ere::compile(&pat).ok()
+                sigmaos_apt_cache::ere::Ere::compile(&pat, true).ok()
             } else {
                 None
             };
@@ -5874,16 +5950,24 @@ fn cmd_search(args: &[String]) -> ExitCode {
     }
     let cfg = config::system_config();
     let num_patterns = o.pos.len();
-    let patterns: Vec<sigmaos_apt_cache::ere::Ere> = o
-        .pos
-        .iter()
-        .map(|p| sigmaos_apt_cache::ere::Ere::new(p))
-        .collect();
+    // Upstream compiles every pattern upfront; the first regcomp
+    // failure aborts with "Regex compilation error".
+    let mut patterns: Vec<sigmaos_apt_cache::ere::Ere> = Vec::with_capacity(o.pos.len());
+    for p in &o.pos {
+        match sigmaos_apt_cache::ere::Ere::compile(p, true) {
+            Ok(e) => patterns.push(e),
+            Err(_) => {
+                err::error("Regex compilation error".to_string());
+                return dispatch_exit(false);
+            }
+        }
+    }
     let ere_opts = sigmaos_apt_cache::ere::EreOpts {
         icase: true,
         newline_anchors: false,
     };
     let names_only = cfg.find_b("APT::Cache::NamesOnly", false);
+    let show_full = cfg.find_b("APT::Cache::ShowFull", false);
     let langs = util::get_languages(&cfg, false);
     let archs = util::get_architectures(&cfg);
     let barbarian: Vec<String> = cfg
@@ -5979,6 +6063,12 @@ fn cmd_search(args: &[String]) -> ExitCode {
     let mut entries: Vec<SearchEntry> = df_list.into_iter().flatten().collect();
     entries.sort_by_key(|e| (e.pf, e.off));
 
+    // ShowFull records go through DisplayRecordV1 — needs a resolver
+    // for index-file access and a buffered stdout like `show`.
+    let mut resolver = DepResolver::new(&cache, &cfg, &prefs);
+    let stdout = std::io::stdout();
+    let mut out = SigpipeWriter::new(std::io::BufWriter::new(stdout.lock()));
+
     for e in entries {
         let gid = e.grp as usize;
         let offset = gid * num_patterns;
@@ -6036,6 +6126,29 @@ fn cmd_search(args: &[String]) -> ExitCode {
         if !matched_all {
             continue;
         }
+        if show_full {
+            // LookupParser: first non-NotSource VerFile, else the head
+            // VerFile; DisplayRecordV1 prints the full stanza.
+            let vfs = cache.ver_files(e.ver);
+            let vf = vfs
+                .iter()
+                .copied()
+                .find(|(pf, _)| {
+                    cache.pf_flags(*pf) & sigmaos_apt_cache::cache::flag::NOT_SOURCE == 0
+                })
+                .or_else(|| vfs.first().copied());
+            let Some((vpf, voff)) = vf else {
+                continue;
+            };
+            let Some(vbytes) = resolver.index_bytes(vpf) else {
+                continue;
+            };
+            let Some(section) = record_section(&vbytes, voff) else {
+                continue;
+            };
+            let _ = display_record_v1(&mut resolver, &langs, e.ver, vpf, section, None, &mut out);
+            continue;
+        }
         // Name - ShortDesc from the DescFile record.
         let Some(bytes) = search_file_bytes(&cache, &mut files, e.pf) else {
             continue;
@@ -6052,7 +6165,8 @@ fn cmd_search(args: &[String]) -> ExitCode {
             .to_string();
         println!("{name} - {short}");
     }
-    if std::io::stdout().flush().is_err() {
+    let flushed = out.flush().is_ok() && std::io::stdout().flush().is_ok();
+    if !flushed {
         return ExitCode::from(100);
     }
     ExitCode::SUCCESS

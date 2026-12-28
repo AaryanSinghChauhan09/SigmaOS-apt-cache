@@ -589,7 +589,7 @@ fn priority_no_l10n(prio: u8) -> &'static str {
 /// `BaseRegexMatcher` ctor — compiles ERE|ICASE|NOSUB; on failure the
 /// error is queued and the matcher never matches.
 fn compile_re(pattern: &str) -> Option<Ere> {
-    match Ere::compile(pattern) {
+    match Ere::compile(pattern, true) {
         Ok(e) => Some(e),
         Err(err) => {
             crate::err::error(format!("Regex compilation error - {err}"));

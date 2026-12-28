@@ -49,14 +49,14 @@ struct Parser {
     /// Open `(` groups — a `)` only closes a sequence while > 0;
     /// unmatched `)` is a literal (glibc regcomp behavior).
     depth: usize,
+    /// REG_ICASE at compile time — bracket ranges are scanned in
+    /// toupper space, matching glibc's case-folded regcomp.
+    icase: bool,
 }
 
 impl Parser {
     fn peek(&self) -> Option<char> {
         self.s.get(self.i).copied()
-    }
-    fn peek_at(&self, off: usize) -> Option<char> {
-        self.s.get(self.i + off).copied()
     }
     fn bump(&mut self) -> Option<char> {
         let c = self.peek();
@@ -197,38 +197,37 @@ impl Parser {
     }
 
     fn parse_class(&mut self) -> Ast {
-        let mut neg = false;
-        if self.peek() == Some('^') {
-            neg = true;
-            self.i += 1;
-        }
-        let mut items: Vec<(char, char)> = Vec::new();
-        let mut first = true;
-        while let Some(c) = self.peek() {
-            if c == ']' && !first {
-                self.i += 1;
-                break;
-            }
-            first = false;
-            let lo = if c == '\\' {
-                self.i += 1;
-                self.bump().unwrap_or('\\')
-            } else {
-                self.bump().unwrap()
-            };
-            // `a-z` range; `-` is literal at the edges.
-            if self.peek() == Some('-') && self.peek_at(1).is_some_and(|n| n != ']') {
-                self.i += 1;
-                let mut hi = self.bump().unwrap_or('-');
-                if hi == '\\' {
-                    hi = self.bump().unwrap_or('\\');
+        // self.i is just past the '[' — scan_class wants its index.
+        match scan_class(&self.s, self.i - 1, self.icase) {
+            Ok(scan) => {
+                self.i = scan.end;
+                Ast::Class {
+                    neg: scan.neg,
+                    items: scan.items,
                 }
-                items.push((lo.min(hi), lo.max(hi)));
-            } else {
-                items.push((lo, lo));
+            }
+            Err(_) => {
+                // Lenient fallback for patterns compile() rejects:
+                // upstream regcomp fails outright, so the class
+                // matches nothing.
+                let mut j = self.i;
+                if self.s.get(j) == Some(&'^') {
+                    j += 1;
+                }
+                while let Some(&c) = self.s.get(j) {
+                    if c == ']' && j > self.i {
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                self.i = j;
+                Ast::Class {
+                    neg: false,
+                    items: Vec::new(),
+                }
             }
         }
-        Ast::Class { neg, items }
     }
 }
 
@@ -518,11 +517,17 @@ pub struct Ere {
 impl Ere {
     /// Compile `pattern`. Invalid patterns are accepted leniently,
     /// matching the parser's error recovery.
-    pub fn new(pattern: &str) -> Self {
+    ///
+    /// `icase` is the compile-time REG_ICASE flag: under it glibc
+    /// scans bracket ranges in toupper space (`[A-z]` excludes the
+    /// punctuation between 'Z' and 'a', and `toupper(lo) >
+    /// toupper(hi)` is ERANGE).
+    pub fn new(pattern: &str, icase: bool) -> Self {
         let mut p = Parser {
             s: pattern.chars().collect(),
             i: 0,
             depth: 0,
+            icase,
         };
         let ast = p.parse_alt();
         let mut states = vec![State::Match]; // state 0 = Match
@@ -555,7 +560,7 @@ impl Ere {
 
 /// Compile `pattern` to an NFA and run the Pike VM over `text`.
 pub fn is_match(pattern: &str, text: &str, opts: EreOpts) -> bool {
-    Ere::new(pattern).is_match(text, opts)
+    Ere::new(pattern, opts.icase).is_match(text, opts)
 }
 
 fn run(states: &[State], start: usize, text: &str, opts: EreOpts) -> bool {
@@ -576,14 +581,17 @@ fn run(states: &[State], start: usize, text: &str, opts: EreOpts) -> bool {
             }
             Pred::Any => !(opts.newline_anchors && c == '\n'),
             Pred::Set { neg, items } => {
+                // REG_ICASE compares in toupper space: fold the input
+                // char and each range bound, so e.g. [A-z] covers only
+                // A-Z/a-z and [a-\] is the range A-\.
                 let cc = if opts.icase {
-                    c.to_ascii_lowercase()
+                    c.to_ascii_uppercase()
                 } else {
                     c
                 };
                 let mut hit = items.iter().any(|(lo, hi)| {
                     let (lo, hi) = if opts.icase {
-                        (lo.to_ascii_lowercase(), hi.to_ascii_lowercase())
+                        (lo.to_ascii_uppercase(), hi.to_ascii_uppercase())
                     } else {
                         (*lo, *hi)
                     };
@@ -671,15 +679,11 @@ pub const ERR_EEND: &str = "Premature end of regular expression";
 pub const ERR_ESIZE: &str = "Regular expression too big";
 pub const ERR_ERPAREN: &str = "Unmatched ) or \\)";
 
-/// POSIX character class names accepted inside `[:name:]`.
-const POSIX_CLASSES: &[&str] = &[
-    "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space",
-    "upper", "xdigit",
-];
-
 /// Validate `pattern` as a POSIX ERE (the `regcomp(REG_EXTENDED)`
-/// subset). Returns the `regerror` message on failure.
-pub fn validate(pattern: &str) -> Result<(), &'static str> {
+/// subset). `icase` is the REG_ICASE flag — it changes bracket-range
+/// validation (toupper-space comparison). Returns the `regerror`
+/// message on failure.
+pub fn validate(pattern: &str, icase: bool) -> Result<(), &'static str> {
     let c: Vec<char> = pattern.chars().collect();
     let n = c.len();
     let mut i = 0usize;
@@ -762,7 +766,7 @@ pub fn validate(pattern: &str) -> Result<(), &'static str> {
                 i = k + 1;
             }
             '[' => {
-                i = validate_class(&c, i)?;
+                i = validate_class(&c, i, icase)?;
                 atom = true;
             }
             _ => {
@@ -777,9 +781,99 @@ pub fn validate(pattern: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Validate a `[...]` bracket expression starting at `c[i] == '['`;
-/// returns the index just past the closing `]`.
-fn validate_class(c: &[char], i: usize) -> Result<usize, &'static str> {
+/// Result of scanning a `[...]` bracket expression.
+struct ClassScan {
+    neg: bool,
+    /// Inclusive char ranges; POSIX classes are pre-expanded.
+    items: Vec<(char, char)>,
+    /// Index just past the closing ']'.
+    end: usize,
+}
+
+/// One element inside a bracket expression.
+enum ClassElem {
+    /// Rangeable single char (plain char or single-char `[.x.]`
+    /// collating symbol).
+    Ch(char),
+    /// Non-rangeable member set (`[:name:]` class or `[=x=]`
+    /// equivalence class).
+    Set(Vec<(char, char)>),
+}
+
+/// ASCII ranges for a POSIX `[:name:]` class (C locale).
+fn posix_class_ranges(name: &str) -> Option<&'static [(char, char)]> {
+    Some(match name {
+        "alnum" => &[('0', '9'), ('A', 'Z'), ('a', 'z')],
+        "alpha" => &[('A', 'Z'), ('a', 'z')],
+        "blank" => &[('\t', '\t'), (' ', ' ')],
+        "cntrl" => &[('\0', '\u{1f}'), ('\u{7f}', '\u{7f}')],
+        "digit" => &[('0', '9')],
+        "graph" => &[('!', '~')],
+        "lower" => &[('a', 'z')],
+        "print" => &[(' ', '~')],
+        "punct" => &[('!', '/'), (':', '@'), ('[', '`'), ('{', '~')],
+        "space" => &[('\t', '\r'), (' ', ' ')],
+        "upper" => &[('A', 'Z')],
+        "xdigit" => &[('0', '9'), ('A', 'F'), ('a', 'f')],
+        _ => return None,
+    })
+}
+
+/// Parse one bracket-expression element at `c[*j]`, advancing `*j`.
+/// `[` followed by `:`/`.`/`=` opens a named element; anything else —
+/// including `\`, which is a literal char in POSIX ERE bracket
+/// expressions — is a single char.
+fn class_element(c: &[char], j: &mut usize) -> Result<ClassElem, &'static str> {
+    let n = c.len();
+    let i = *j;
+    if c[i] == '[' && i + 1 < n && matches!(c[i + 1], ':' | '.' | '=') {
+        let kind = c[i + 1];
+        let mut k = i + 2;
+        let mut found = None;
+        while k + 1 < n {
+            if c[k] == kind && c[k + 1] == ']' {
+                found = Some(k);
+                break;
+            }
+            k += 1;
+        }
+        let Some(k) = found else {
+            return Err(ERR_EBRACK);
+        };
+        let name: String = c[i + 2..k].iter().collect();
+        *j = k + 2;
+        return match kind {
+            ':' => {
+                let ranges = posix_class_ranges(&name).ok_or(ERR_ECTYPE)?;
+                Ok(ClassElem::Set(ranges.to_vec()))
+            }
+            '.' => {
+                let mut it = name.chars();
+                match (it.next(), it.next()) {
+                    (Some(ch), None) => Ok(ClassElem::Ch(ch)),
+                    _ => Err(ERR_ECOLLATE),
+                }
+            }
+            _ => {
+                let mut it = name.chars();
+                match (it.next(), it.next()) {
+                    (Some(ch), None) => Ok(ClassElem::Set(vec![(ch, ch)])),
+                    _ => Err(ERR_ECOLLATE),
+                }
+            }
+        };
+    }
+    let ch = c[i];
+    *j = i + 1;
+    Ok(ClassElem::Ch(ch))
+}
+
+/// Scan a `[...]` bracket expression starting at `c[i] == '['`,
+/// following glibc `parse_bracket_exp`: `\` is literal, a leading
+/// `]` is a literal char, `-` is a range operator except as the
+/// first element or immediately before `]`, and class/equivalence
+/// elements cannot be range endpoints.
+fn scan_class(c: &[char], i: usize, icase: bool) -> Result<ClassScan, &'static str> {
     let n = c.len();
     let mut j = i + 1;
     if j >= n {
@@ -787,84 +881,99 @@ fn validate_class(c: &[char], i: usize) -> Result<usize, &'static str> {
         // REG_BADPAT, not REG_EBRACK.
         return Err(ERR_BADPAT);
     }
-    let mut first = true;
+    let mut neg = false;
     if c[j] == '^' {
+        neg = true;
         j += 1;
         if j >= n {
             return Err(ERR_BADPAT);
         }
     }
+    let mut items: Vec<(char, char)> = Vec::new();
+    let mut elems = 0usize;
     loop {
         if j >= n {
             return Err(ERR_EBRACK);
         }
-        if c[j] == ']' && !first {
-            return Ok(j + 1);
+        if c[j] == ']' && elems > 0 {
+            return Ok(ClassScan {
+                neg,
+                items,
+                end: j + 1,
+            });
         }
-        first = false;
-        // POSIX character class [:name:]
-        if c[j] == '[' && j + 1 < n && c[j + 1] == ':' {
-            let mut k = j + 2;
-            let mut found = false;
-            while k + 1 < n {
-                if c[k] == ':' && c[k + 1] == ']' {
-                    found = true;
-                    break;
-                }
-                k += 1;
+        let elem = class_element(c, &mut j)?;
+        elems += 1;
+        // A '-' element is only valid as the first element or
+        // immediately before the closing ']'.
+        if let ClassElem::Ch('-') = elem {
+            if elems > 1 && (j >= n || c[j] != ']') {
+                return Err(ERR_ERANGE);
             }
-            if !found {
-                return Err(ERR_EBRACK);
-            }
-            let name: String = c[j + 2..k].iter().collect();
-            if !POSIX_CLASSES.contains(&name.as_str()) {
-                return Err(ERR_ECTYPE);
-            }
-            j = k + 2;
-            continue;
         }
-        // Single character (possibly escaped).
-        let lo = if c[j] == '\\' {
-            j += 1;
-            if j >= n {
-                return Err(ERR_EBRACK);
-            }
-            c[j]
-        } else {
-            c[j]
-        };
-        j += 1;
-        // Range `x-y` — '-' is literal at the edges.
-        if j < n && c[j] == '-' && j + 1 < n && c[j + 1] != ']' {
-            j += 1;
-            let hi = if c[j] == '\\' {
-                j += 1;
-                if j >= n {
+        // `x-y` range — only plain chars may start one. A '-' here
+        // is the range operator: '-' at end-of-pattern is EBRACK
+        // (glibc hits END_OF_RE while peeking the range endpoint),
+        // '-' before ']' stays literal for the next iteration.
+        if let ClassElem::Ch(lo) = elem {
+            if j < n && c[j] == '-' {
+                if j + 1 >= n {
                     return Err(ERR_EBRACK);
                 }
-                c[j]
-            } else {
-                c[j]
-            };
-            j += 1;
-            if lo > hi {
-                return Err(ERR_ERANGE);
+                if c[j + 1] != ']' {
+                    j += 1; // consume '-'
+                    let end_elem = class_element(c, &mut j)?;
+                    let hi = match end_elem {
+                        ClassElem::Ch(h) => h,
+                        ClassElem::Set(_) => return Err(ERR_ERANGE),
+                    };
+                    // REG_ICASE validates ranges in toupper space;
+                    // items stay literal — the matcher folds.
+                    let (flo, fhi) = if icase {
+                        (lo.to_ascii_uppercase(), hi.to_ascii_uppercase())
+                    } else {
+                        (lo, hi)
+                    };
+                    if flo > fhi {
+                        return Err(ERR_ERANGE);
+                    }
+                    items.push((lo, hi));
+                    continue;
+                }
             }
-            // A '-' right after a range end starts another range.
-            if j + 1 < n && c[j] == '-' && c[j + 1] != ']' {
-                return Err(ERR_ERANGE);
-            }
-            continue;
+        }
+        match elem {
+            ClassElem::Ch(ch) => items.push((ch, ch)),
+            ClassElem::Set(r) => items.extend(r.iter().copied()),
         }
     }
 }
 
+/// Validate a `[...]` bracket expression starting at `c[i] == '['`;
+/// returns the index just past the closing `]`.
+fn validate_class(c: &[char], i: usize, icase: bool) -> Result<usize, &'static str> {
+    scan_class(c, i, icase).map(|scan| scan.end)
+}
+
 impl Ere {
-    /// regcomp(REG_EXTENDED|REG_ICASE|REG_NOSUB) + regexec — returns
-    /// the `regerror` text when the pattern does not compile.
-    pub fn compile(pattern: &str) -> Result<Ere, &'static str> {
-        validate(pattern)?;
-        Ok(Ere::new(pattern))
+    /// regcomp + regexec — returns the `regerror` text when the
+    /// pattern does not compile. `icase` is the REG_ICASE flag.
+    pub fn compile(pattern: &str, icase: bool) -> Result<Ere, &'static str> {
+        validate(pattern, icase)?;
+        Ok(Ere::new(pattern, icase))
+    }
+}
+
+/// `pkgVersionMatch::ExpressionMatches` ERE arm: strict regcomp
+/// (REG_EXTENDED|REG_ICASE); a pattern that fails to compile warns
+/// and never matches.
+pub fn expression_match(pattern: &str, text: &str, opts: EreOpts) -> bool {
+    match Ere::compile(pattern, opts.icase) {
+        Ok(e) => e.is_match(text, opts),
+        Err(_) => {
+            crate::err::warning(format!("Invalid regular expression: {pattern}"));
+            false
+        }
     }
 }
 
@@ -935,6 +1044,27 @@ mod tests {
         assert!(m("[^a-c]+", "xyz"));
         assert!(m("[]a]+", "]a]"));
         assert!(m("[a-]", "-"));
+        // `\` is literal inside brackets: non-icase [a\-z] is
+        // {a} ∪ [\–z].
+        let noicase = EreOpts {
+            icase: false,
+            newline_anchors: false,
+        };
+        assert!(is_match("[a\\-z]", "m", noicase));
+        assert!(is_match("[a\\-z]", "]", noicase));
+        assert!(is_match("[a\\-z]", "\\", noicase));
+        assert!(!is_match("[a\\-z]", "5", noicase));
+        assert!(!is_match("[a\\-z]", "-", noicase));
+        // []-a] is the range ]–a (non-icase).
+        assert!(is_match("[]-a]", "_", noicase));
+        assert!(!is_match("[]-a]", "b", noicase));
+        // POSIX classes inside brackets (REG_ICASE folds upper/lower
+        // to alpha).
+        assert!(m("[[:digit:]]", "5"));
+        assert!(!m("[[:digit:]]", "a"));
+        assert!(m("[[:upper:]]", "A"));
+        assert!(m("[[:upper:]]", "a")); // icase → alpha
+        assert!(!is_match("[[:upper:]]", "a", noicase));
     }
 
     #[test]
@@ -1121,13 +1251,56 @@ mod tests {
             ("[\\w]", None),
             ("[\\]]x", None),
             ("[a\\]b]", None),
-            // glibc reports "Invalid range end" for `\-` inside a
-            // bracket class; we treat `\-` as a literal dash.
-            // (Observed divergence; vanishingly rare in practice.)
-            ("[a\\-z]", None),
-            // Likewise `[]-a]` — glibc rejects a range starting at
-            // the leading literal `]`; we accept `]`–`a`.
-            ("[]-a]", None),
+            // Bracket-expression edges, verified against glibc
+            // regcomp(REG_EXTENDED|REG_ICASE|REG_NOSUB): `\` is a
+            // literal char inside brackets (no
+            // RE_BACKSLASH_ESCAPE_IN_LISTS), a leading `]` is
+            // literal, `-` is a range operator except as the first
+            // element or immediately before `]`, class/equivalence
+            // elements cannot be range endpoints, and range
+            // validity compares toupper-folded bounds.
+            ("[a\\-z]", Some("Invalid range end")), // range \–Z inverts
+            ("[\\-a]", Some("Invalid range end")),
+            ("[]-a]", Some("Invalid range end")), // ] > A
+            ("[^]a]", None),
+            ("[a-b-c]", Some("Invalid range end")),
+            ("[a-b-]", None),
+            ("[a--]", Some("Invalid range end")),
+            ("[---]", None),
+            ("[---a]", None),
+            ("[--a]", None),
+            ("[-a-b]", None),
+            ("[+--]", None),
+            ("[\\\\-a]", Some("Invalid range end")), // \\-a → \–A inverts
+            ("[a\\\\]b]", None),                     // class {a,\} then literal "b]"
+            ("[[.a.]]", None),
+            ("[[=a=]]", None),
+            ("[[.ch.]]", Some("Invalid collation character")),
+            ("[[=ch=]]", Some("Invalid collation character")),
+            ("[[..]]", Some("Invalid collation character")),
+            ("[[==]]", Some("Invalid collation character")),
+            ("[[.a.]-z]", None),
+            ("[[.b.]-a]", Some("Invalid range end")),
+            ("[[=a=]-z]", Some("Invalid range end")),
+            ("[a-[.b.]]", None),
+            ("[a-[=b=]]", Some("Invalid range end")),
+            ("[a-[:digit:]]", Some("Invalid range end")),
+            ("[[:digit:]-z]", Some("Invalid range end")),
+            ("[[:digit:]-]", None),
+            ("[[:alpha:]x]", None),
+            ("[a-b[:digit:]]", None),
+            ("[-[:digit:]]", None),
+            ("[[:]:]", Some("Invalid character class name")),
+            ("[a-\\\\]", None), // a–\ is A–\ under icase
+            ("[a-b-\\\\-d]", Some("Invalid range end")),
+            // icase range-folding edges
+            ("[A-z]", None),
+            ("[Z-a]", Some("Invalid range end")),
+            ("[a-A]", None),
+            ("[A-a]", None),
+            ("[a-`]", None),
+            ("[_-z]", Some("Invalid range end")),
+            ("[a-zA-Z]", None),
             ("a{32767,32768}", Some("Regular expression too big")),
             ("a{32768,32767}", Some("Invalid content of \\{\\}")),
             ("a{,32768}", Some("Regular expression too big")),
@@ -1139,11 +1312,55 @@ mod tests {
         for (pat, want) in cases {
             let want = want.map_or(Ok(()), Err);
             assert_eq!(
-                validate(pat),
+                validate(pat, true),
                 want,
                 "pattern {pat:?}: got {:?}, want {want:?}",
-                validate(pat)
+                validate(pat, true)
             );
         }
+    }
+
+    #[test]
+    fn icase_bracket_ranges() {
+        // REG_ICASE compares bracket ranges in toupper space:
+        // [A-z] covers only A-Z/a-z (the [,\,],^,_,` gap is excluded)
+        // while non-icase treats it as the literal range.
+        assert!(m("[A-z]", "a"));
+        assert!(m("[A-z]", "A"));
+        assert!(!m("[A-z]", "["));
+        assert!(!m("[A-z]", "`"));
+        assert!(!m("[A-z]", "{"));
+        assert!(is_match(
+            "[A-z]",
+            "[",
+            EreOpts {
+                icase: false,
+                newline_anchors: false
+            }
+        ));
+        // [a-\] is valid only under icase (A–\ in toupper space) and
+        // matches letters whose uppercase lands in A–\.
+        let e = Ere::compile("[a-\\]", true).unwrap();
+        assert!(e.is_match(
+            "b",
+            EreOpts {
+                icase: true,
+                newline_anchors: false
+            }
+        ));
+        assert!(e.is_match(
+            "A",
+            EreOpts {
+                icase: true,
+                newline_anchors: false
+            }
+        ));
+        assert!(!e.is_match(
+            "9",
+            EreOpts {
+                icase: true,
+                newline_anchors: false
+            }
+        ));
     }
 }

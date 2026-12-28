@@ -39,6 +39,7 @@ Use this skill whenever modifying `SigmaOS-apt-cache` code, tests, manifests, or
 - **`APT::VersionList` is FIFO** (`VersionContainer<std::list>`), not sorted — insertion order is package-index order, duplicates preserved.
 - **libstdc++ `std::sort` is unstable** — `pkgPrioSortList` ties (arch variants) need `util::gnu_sort`, a faithful introsort port.
 - **`pkgTagSection::FindS` folding**: interior whitespace (trailing spaces before newlines, leading spaces on later continuation lines) is preserved verbatim; only the value's trailing whitespace is trimmed; `Description:\n cont` resolves to `cont`; extension keys (`Description-*`) match case-insensitively, known keys case-sensitively; last duplicate field wins.
+- **ERE bracket collation is locale-dependent**: `src/ere.rs` implements the glibc C/POSIX collseq model (verified under `C`/`C.UTF-8`): `\` is a literal char inside `[...]`, leading `]` literal, `-` is a range operator except first/before-`]`, range validity under `REG_ICASE` compares `toupper`-folded endpoints, `[A-z]` matches only `A-Za-z`. Under UTF-8 locales with ISO-14651 collation (en_US/en_IN etc.) glibc reorders punctuation vs letters, so exotic ranges like `[a\-z]`, `[]-a]`, `[_-z]` may compile/match differently — real apt itself diverges across locales; differential tests should run under `LC_ALL=C`.
 
 ## 3. Rules & Guidelines
 

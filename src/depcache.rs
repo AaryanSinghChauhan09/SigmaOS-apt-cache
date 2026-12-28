@@ -793,7 +793,7 @@ impl<'a> DepCache<'a> {
                 if re.is_empty() {
                     None
                 } else {
-                    match Ere::compile(&re) {
+                    match Ere::compile(&re, true) {
                         Ok(e) => Some(e),
                         Err(err) => {
                             crate::err::error(format!("Regex compilation error - {err}"));
@@ -827,7 +827,7 @@ impl<'a> DepCache<'a> {
                         re.push_str("-.*$");
                     }
                 }
-                match Ere::compile(&re) {
+                match Ere::compile(&re, true) {
                     Ok(e) => Some(e),
                     Err(err) => {
                         crate::err::error(format!("Regex compilation error - {err}"));
@@ -873,7 +873,7 @@ impl<'a> DepCache<'a> {
                 v.push(None);
             } else {
                 for p in &patterns {
-                    match Ere::compile(p) {
+                    match Ere::compile(p, true) {
                         Ok(e) => v.push(Some(e)),
                         Err(_) => crate::err::warning(format!(
                             "Invalid regular expression '{p}' in configuration option 'APT::NeverAutoRemove' will be ignored."

@@ -815,7 +815,7 @@ pub fn expression_matches(pattern: &str, text: Option<&str>) -> bool {
         return false;
     };
     if pattern.len() >= 2 && pattern.starts_with('/') && pattern.ends_with('/') {
-        return crate::ere::is_match(
+        return crate::ere::expression_match(
             &pattern[1..pattern.len() - 1],
             text,
             crate::ere::EreOpts {
