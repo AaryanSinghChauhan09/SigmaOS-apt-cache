@@ -89,7 +89,7 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: apt-cache package index query tool
- apt-cache package index query tool
+ SigmaOS component: apt-cache package index query tool
 CTL
 
 PKG_DESC="$(sed -n 's/^Description: //p' "${STAGE}/DEBIAN/control" | head -1)"
