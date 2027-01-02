@@ -2,6 +2,7 @@
 
 - [Home](Home.md)
 - [apt-cache_Wiki](apt-cache_Wiki.md) — SigmaOS-apt-cache Component Wiki
+- [Development-Plan](Development-Plan.md) — SigmaOS-apt-cache — Development Plan
 - [Regression-matrix](Regression-matrix.md) — SigmaOS-apt-cache — Regression Matrix
 - [SIGMAOS-APT-CACHE_Wiki](SIGMAOS-APT-CACHE_Wiki.md) — SigmaOS-apt-cache Component Wiki
 
